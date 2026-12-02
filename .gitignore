@@ -1,0 +1,10 @@
+# Local test results & reports
+node_modules/
+test-results/
+playwright-report/
+
+# Environment variables
+.env
+
+# Authentication state & session
+playwright/.auth/
