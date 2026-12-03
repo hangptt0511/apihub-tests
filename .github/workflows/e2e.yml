@@ -72,7 +72,7 @@ jobs:
         run: |
           set -u
           READY_URL="${BASE_URL%/}/api/v1/health/check"
-          MAX_ATTEMPTS=6
+          MAX_ATTEMPTS=18
           SLEEP_SECONDS=10
 
           for i in $(seq 1 "$MAX_ATTEMPTS"); do
