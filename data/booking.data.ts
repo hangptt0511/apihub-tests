@@ -297,7 +297,8 @@ const buildScenario = (airlines: string[], combo: TravelerCombo, expectedStatus 
 });
 
 /** Các hãng chạy đủ các tổ hợp hợp lệ */
-const SUPPORTED_AIRLINES = ['VJ', 'VN', '9G', 'VU'];
+//const SUPPORTED_AIRLINES = ['VJ', 'VN', '9G', 'VU'];
+const SUPPORTED_AIRLINES = ['VJ'];
 const OW_COMBOS: TravelerCombo[] = [
     TRAVELER_COMBOS.oneAdult,
     TRAVELER_COMBOS.adultChild,

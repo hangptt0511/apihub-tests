@@ -48,7 +48,7 @@ interface FlowContext {
 /* Request Search theo loại booking                                    */
 /* ------------------------------------------------------------------ */
 
-const DEPARTURE_DAYS = 18;
+const DEPARTURE_DAYS = 15;
 
 /** Điều chỉnh tuyến bay và tripType theo cách API của bạn nhận từng loại booking */
 const searchRouteOf = (bookingType: BookingType) => {

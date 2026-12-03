@@ -217,14 +217,4 @@ export class BaseValidator {
     }
     return body;
   }
-
-  /**
-  * Trích mã bảng giá (vd: "0010926/FBUY-VNHCM") từ message lỗi dạng:
-  * "... code = 0010926/FBUY-VNHCM"
-  */
-  private extractCodeFromMessage(message: string): string | undefined {
-    const text = typeof message === 'string' ? message : JSON.stringify(message ?? '');
-    return text.match(/\bcode\s*=\s*([^\s;,"]+)/i)?.[1];
-  }
-
 }

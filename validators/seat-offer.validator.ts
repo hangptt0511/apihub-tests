@@ -17,8 +17,6 @@ import {
     KNOWN_SEAT_TYPES, KNOWN_SEAT_STATUS 
 } from '../utils/flight.utils';
 
-type FlightOffer = FS_MODELS.FlightSearchResponse;
-
 export class SeatOfferValidator extends BaseValidator {
 
     // =====================================================================

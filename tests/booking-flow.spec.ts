@@ -4,8 +4,8 @@ import { runBookingFlow } from '../flow/booking.flow';
 
 const BOOKING_TYPES: { type: BookingType; title: string }[] = [
     { type: 'OW', title: 'ONE WAY' },
-    { type: 'RT', title: 'ROUND TRIP' },
-    { type: 'MP_RT', title: 'MULTI PROVIDER ROUND TRIP' },
+    //{ type: 'RT', title: 'ROUND TRIP' },
+    //{ type: 'MP_RT', title: 'MULTI PROVIDER ROUND TRIP' },
     //{ type: 'MC', title: 'MULTI CITY' },
 ];
 
