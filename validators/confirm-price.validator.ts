@@ -1,13 +1,14 @@
-// validators/confirm-price.validator.ts
 import { expect } from '@playwright/test';
 import { ApiResponse } from '../core/types';
 import * as CP_MODELS from '../models/confirm-price.model';
 import { ConfirmPriceResponseSchema } from '../schemas/confirm-price.schema';
 import { BaseValidator } from './base.validator';
-import { formatZodIssues } from '../utils/zod-helper';
-import { ExpectedResponse } from '../data/flight-search.data';
 import { FlightContext } from '../core/flight-context';
 import { ConfirmedQuotation } from '../models/confirm-price.model';
+import { fareComponentsOf, fareTotalOf, offerKeyOf, sumPrices, type TripCandidate } from '../utils/flight.utils';
+import { snapshotOfFlightInfos } from '../utils/price.util';
+import { expectPriceListsMatch } from './price-match.validator';
+import { TravelerType } from '../models/enums';
 
 type Quotation = CP_MODELS.QuotationResponse;
 
@@ -40,42 +41,9 @@ export const takeMatch = <T extends { itineraryId?: unknown }>(
     return picked;
 };
 
-export class ConfirmPriceValidator extends BaseValidator {
-
-    // =====================================================================
-    // TẦNG 1: ENVELOPE THÀNH CÔNG
-    // =====================================================================
-
-    validateEnvelopeSuccess(response: ApiResponse<Quotation[]>): void {
-        expect.soft(Number(response.status), 'status phải là 200').toBe(200);
-        expect.soft(response.result, 'result phải là "Succeeded"').toBe('Succeeded');
-        expect.soft(response.error, 'error phải là null').toBeNull();
-    }
-
-    // =====================================================================
-    // TẦNG 2-3: CẤU TRÚC, KIỂU, FIELD BẮT BUỘC
-    // =====================================================================
-
-    validateSchema(response: ApiResponse<Quotation[]>): void {
-        const result = ConfirmPriceResponseSchema.safeParse(response.data);
-
-        if (!result.success) {
-            throw new Error(
-                `[ConfirmPriceValidator] Schema validation failed:\n${formatZodIssues(result.error, response.data)}`,
-            );
-        }
-    }
-
-    /** Như validateSchema, và yêu cầu có ít nhất một quotation */
-    validateSchemaNotEmpty(response: ApiResponse<Quotation[]>): Quotation[] {
-        this.validateSchema(response);
-
-        if (!response.data || response.data.length === 0) {
-            throw new Error('[ConfirmPriceValidator] Danh sách quotation đang rỗng');
-        }
-
-        return response.data;
-    }
+export class ConfirmPriceValidator extends BaseValidator<Quotation[]> {
+    protected readonly name = 'ConfirmPriceValidator';
+    protected readonly schema = ConfirmPriceResponseSchema;
 
     /** Gộp envelope + schema + nghiệp vụ, dùng cho test happy path */
     validateAll(response: ApiResponse<Quotation[]>): Quotation[] {
@@ -93,19 +61,19 @@ export class ConfirmPriceValidator extends BaseValidator {
         quotes.forEach((q, i) => {
             const tag = `Quotation ${i + 1}`;
 
-            expect.soft(q.errorCode ?? null, `${tag}: errorCode phải rỗng`).toBeNull();
-            expect.soft(q.sessionKey?.trim(), `${tag}: thiếu sessionKey`).toBeTruthy();
+            expect.soft(q.errorCode ?? null, `${tag}: errorCode must be empty`).toBeNull();
+            expect.soft(q.sessionKey?.trim(), `${tag}: missing sessionKey`).toBeTruthy();
 
             const info = q.flightInfo;
-            expect.soft(info, `${tag}: thiếu flightInfo`).toBeDefined();
+            expect.soft(info, `${tag}: missing flightInfo`).toBeDefined();
             if (!info) return;
 
-            expect.soft(info.totalPrice, `${tag}: totalPrice phải > 0`).toBeGreaterThan(0);
-            expect.soft(info.currency?.trim(), `${tag}: thiếu currency`).toBeTruthy();
+            expect.soft(info.totalPrice, `${tag}: totalPrice must be > 0`).toBeGreaterThan(0);
+            expect.soft(info.currency?.trim(), `${tag}: missing currency`).toBeTruthy();
 
             if (info.selectedValidatingAirlineCode) {
                 expect
-                    .soft(info.validatingAirlineCodes, `${tag}: selectedValidatingAirlineCode không thuộc validatingAirlineCodes`)
+                    .soft(info.validatingAirlineCodes, `${tag}: selectedValidatingAirlineCode is not in validatingAirlineCodes`)
                     .toContain(info.selectedValidatingAirlineCode);
             }
 
@@ -113,31 +81,39 @@ export class ConfirmPriceValidator extends BaseValidator {
             const seats = info.seats ?? [];
             const ancillaries = info.ancillaries ?? [];
 
-            expect.soft(fares.length, `${tag}: fares đang rỗng`).toBeGreaterThan(0);
+            expect.soft(fares.length, `${tag}: fares is empty`).toBeGreaterThan(0);
 
             fares.forEach((f) => {
-                const ft = `${tag} fare của traveler ${f.travelerId}`;
-                expect.soft(f.travelerId?.trim(), `${ft}: thiếu travelerId`).toBeTruthy();
-                expect.soft(f.price?.total, `${ft}: price.total phải > 0`).toBeGreaterThan(0);
-                if (f.price?.currency) {
-                    expect.soft(f.price.currency, `${ft}: currency khác currency của flightInfo`).toBe(info.currency);
+                const ft = `${tag} Fare of traveler ${f.travelerId}`;
+                expect.soft(f.travelerId?.trim(), `${ft}: missing travelerId`).toBeTruthy();
+                // Em bé có thể được miễn phí (price.total = 0): không kiểm > 0
+                if (String(f.travelerType) !== TravelerType.INFANT) {
+                    expect.soft(f.price?.total, `${ft}: price.total must be > 0`).toBeGreaterThan(0);
                 }
+                if (f.price?.currency) {
+                    expect.soft(f.price.currency, `${ft}: currency differs from flightInfo currency`).toBe(info.currency);
+                }
+                // price.total = base + taxes + serviceFee - commission - discount
+                expect
+                    .soft(
+                        round2(f.price?.total ?? 0),
+                        `${ft}: price.total differs from base + taxes + serviceFee - commission - discount (${fareTotalOf(f.price)}; ${fareComponentsOf(f.price)})`,
+                    )
+                    .toBeCloseTo(fareTotalOf(f.price), 2);
             });
 
             // Ghế và dịch vụ phải gắn với một hành khách cụ thể
             seats.forEach((s) =>
-                expect.soft(s.travelerId?.trim(), `${tag} ghế ${s.name ?? s.rowNumber}: thiếu travelerId`).toBeTruthy(),
+                expect.soft(s.travelerId?.trim(), `${tag} seat ${s.name ?? s.rowNumber}: missing travelerId`).toBeTruthy(),
             );
             ancillaries.forEach((a) =>
-                expect.soft(a.travelerId?.trim(), `${tag} ancillary ${a.category} ${a.name}: thiếu travelerId`).toBeTruthy(),
+                expect.soft(a.travelerId?.trim(), `${tag} ancillary ${a.category} ${a.name}: missing travelerId`).toBeTruthy(),
             );
 
-            // totalPrice = tổng fares + ghế + dịch vụ (giả định, xác nhận với BA)
-            const sum = (items: { price?: CP_MODELS.Price }[]) =>
-                items.reduce((s, x) => s + (x.price?.total ?? 0), 0);
-            const expectedTotal = round2(sum(fares) + sum(seats) + sum(ancillaries));
+            // totalPrice = Σ fares.total + ghế + dịch vụ (phí, hoa hồng, giảm giá đã nằm trong fares.total)
+            const expectedTotal = round2(sumPrices(fares) + sumPrices(seats) + sumPrices(ancillaries));
             expect
-                .soft(info.totalPrice ?? 0, `${tag}: totalPrice lệch tổng fares + seats + ancillaries (${expectedTotal})`)
+                .soft(info.totalPrice ?? 0, `${tag}: totalPrice differs from fares + seats + ancillaries (${expectedTotal})`)
                 .toBeCloseTo(expectedTotal, 2);
         });
     }
@@ -156,17 +132,17 @@ export class ConfirmPriceValidator extends BaseValidator {
 
         fares.forEach((f) => {
             const t = f.travelerId ? travelerById.get(f.travelerId) : undefined;
-            expect.soft(t, `Fare trỏ tới traveler ${f.travelerId} không có trong request`).toBeDefined();
+            expect.soft(t, `Fare references traveler ${f.travelerId} not in request`).toBeDefined();
             if (t && f.travelerType) {
                 expect
-                    .soft(String(f.travelerType), `Traveler ${t.id}: travelerType trong response khác request`)
+                    .soft(String(f.travelerType), `Traveler ${t.id}: travelerType in response differs from request`)
                     .toBe(String(t.travelerType));
             }
         });
 
         request.travelers.forEach((t) => {
             expect
-                .soft(fares.some((f) => f.travelerId === t.id), `Traveler ${t.id} không có fare nào trong response`)
+                .soft(fares.some((f) => f.travelerId === t.id), `Traveler ${t.id} has no fare in response`)
                 .toBe(true);
         });
 
@@ -200,11 +176,11 @@ export class ConfirmPriceValidator extends BaseValidator {
                     seats
                         .filter((s) => same(s.travelerId, req.travelerId))
                         .map((s) => `${s.rowNumber}${s.columnId} (${s.itineraryId}-${s.segmentId})`)
-                        .join(', ') || 'không có ghế nào';
+                        .join(', ') || 'no seats';
                 expect
                     .soft(
                         found,
-                        `Chặng ${index + 1}: ghế ${req.rowNumber}${req.columnId} (traveler ${req.travelerId}, segment ${req.itineraryId}-${req.segmentId}) không có trong response. Ghế của traveler này trong response: ${actual}`,
+                        `Trip ${index + 1}: seat ${req.rowNumber}${req.columnId} (traveler ${req.travelerId}, segment ${req.itineraryId}-${req.segmentId}) not found in response. Seats of this traveler in response: ${actual}`,
                     )
                     .toBeDefined();
             });
@@ -218,17 +194,41 @@ export class ConfirmPriceValidator extends BaseValidator {
                 expect
                     .soft(
                         found,
-                        `Chặng ${index + 1}: ancillary ${req.category} id ${req.id} (traveler ${req.travelerId}, itinerary ${req.itineraryId}) không có trong response`,
+                        `Trip ${index + 1}: ancillary ${req.category} id ${req.id} (traveler ${req.travelerId}, itinerary ${req.itineraryId}) not found in response`,
                     )
                     .toBeDefined();
             });
         });
     }
 
+    /**
+     * Giá không đổi so với Search (specs/price-match.md mục 4.2): mỗi quotation so với fareOption đã chọn
+     * của offer tương ứng. `trips`: chuyến đã chọn theo thứ tự gửi Confirm price; offer gộp nhiều chặng gộp
+     * thành một (giống buildConfirmPriceRequest). Số quotation khác số offer thì so cả lượt.
+     */
+    validatePricesMatchSearch(trips: TripCandidate[], quotes: Quotation[]): void {
+        const offers: { key: string; tripIndexes: number[]; price: TripCandidate['price'] }[] = [];
+        for (const trip of trips) {
+            const key = offerKeyOf(trip);
+            const existing = offers.find((o) => o.key === key);
+            if (existing) existing.tripIndexes.push(trip.tripIndex);
+            else offers.push({ key, tripIndexes: [trip.tripIndex], price: trip.price });
+        }
+        const tripsOf = (i: number): string => offers[i]?.tripIndexes.join('+') ?? '-';
+
+        expectPriceListsMatch(
+            'confirm',
+            quotes.map((q, i) => ({ tag: `Quotation ${i + 1} (trip ${tripsOf(i)})`, price: snapshotOfFlightInfos(q.flightInfo) })),
+            'search',
+            offers.map((o, i) => ({ tag: `trip ${tripsOf(i)}`, price: o.price })),
+            'All quotations',
+        );
+    }
+
     /** Booking bị tách PNR thì giá có thể cao hơn, dùng khi test cần giữ nguyên một PNR */
     validateNoSplitBooking(quotes: Quotation[]): void {
         quotes.forEach((q, i) => {
-            expect.soft(q.splitBookingReason ?? null, `Quotation ${i + 1}: booking bị tách PNR`).toBeNull();
+            expect.soft(q.splitBookingReason ?? null, `Quotation ${i + 1}: booking was split into multiple PNRs`).toBeNull();
         });
     }
 
@@ -239,12 +239,13 @@ export class ConfirmPriceValidator extends BaseValidator {
     selectAndStore(quotes: Quotation[], context: FlightContext): ConfirmedQuotation[] {
         const stored: ConfirmedQuotation[] = quotes.map((q, i) => {
             const total = q.flightInfo?.totalPrice;
-            expect(total, `Quotation ${i + 1}: thiếu flightInfo.totalPrice`).toBeDefined();
+            expect(total, `Quotation ${i + 1}: missing flightInfo.totalPrice`).toBeDefined();
 
             return {
                 quotationIndex: i + 1,
                 sessionKey: q.sessionKey,
                 totalPrice: total!,
+                price: snapshotOfFlightInfos(q.flightInfo),
                 currency: q.flightInfo?.currency,
             };
         });
@@ -253,28 +254,12 @@ export class ConfirmPriceValidator extends BaseValidator {
         return stored;
     }
 
-    // =====================================================================
-    // TẦNG 6: RESPONSE LỖI (NEGATIVE)
-    // =====================================================================
-
-    /** Lỗi ở mức envelope (request sai, không có quyền...) */
-    validateError(response: ApiResponse<unknown>, expected: ExpectedResponse): void {
-        expect.soft(response.result, 'result phải là "Failed"').toBe('Failed');
-        expect.soft(Number(response.status), 'status không khớp').toBe(expected.status);
-        expect.soft(response.error?.code, 'error.code không khớp').toBe(expected.code);
-        expect.soft(response.error?.message, 'error.message không khớp').toBe(expected.message);
-        if (expected.data) {
-            expect.soft(response.error?.data, 'error.data không khớp').toEqual(expected.data);
-        }
-        expect.soft(response.data, 'data phải là null').toBeNull();
-    }
-
     /** Lỗi ở mức quotation (envelope vẫn Succeeded nhưng success = false, ví dụ 430 searchKeyNotFound) */
     validateQuotationFailure(quote: Quotation, expected: { errorCode: number; errorKey?: string }): void {
-        expect.soft(quote.errorCode, 'errorCode không khớp').toBe(expected.errorCode);
+        expect.soft(quote.errorCode, 'errorCode mismatch').toBe(expected.errorCode);
         if (expected.errorKey) {
-            expect.soft(quote.errorKey, 'errorKey không khớp').toBe(expected.errorKey);
+            expect.soft(quote.errorKey, 'errorKey mismatch').toBe(expected.errorKey);
         }
-        expect.soft(quote.flightInfo ?? null, 'flightInfo phải rỗng khi lỗi').toBeNull();
+        expect.soft(quote.flightInfo ?? null, 'flightInfo must be empty on error').toBeNull();
     }
 }

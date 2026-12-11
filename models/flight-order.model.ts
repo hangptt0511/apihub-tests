@@ -1,3 +1,4 @@
+import type { PriceSnapshot } from './price.model';
 import type {
   Contact,
   FareDetailsBySegment,
@@ -6,7 +7,15 @@ import type {
   Traveler,
   FlightOfferRequest
 } from './confirm-price.model';
-import { TravelerType, TripType, SeatClass, AncillaryCategory, BookingStatus } from './enums';
+import {
+  TravelerType,
+  TripType,
+  SeatClass,
+  AncillaryCategory,
+  BookingStatus,
+  TicketType,
+  TicketRelatedType,
+} from './enums';
 
 /**
  * Thông tin xác nhận giá để kiểm tra xem giá có thay đổi hay không
@@ -56,9 +65,91 @@ export interface FlightOrderRequest {
 /** Trạng thái hệ thống (SystemStatusEnum) */
 export type SystemStatusEnum = string;
 
+/** Thông tin từng coupon (chặng bay) của vé */
+export interface CouponInfo {
+  /** Mã hãng bán vé (marketing carrier) (Ví dụ: "VN") */
+  airline?: string;
+
+  /** Mã hãng khai thác (operating carrier) (Ví dụ: "VN") */
+  operator?: string;
+
+  /** Hạng đặt chỗ (fare class) (Ví dụ: "A") */
+  fareClass?: string;
+
+  /** Mã cơ sở giá vé (fare basis) (Ví dụ: "AVNF") */
+  fareBasis?: string;
+
+  /** Sân bay đi (Ví dụ: "HAN") */
+  startPoint?: string;
+
+  /** Sân bay đến (Ví dụ: "SGN") */
+  endPoint?: string;
+
+  /** Số hiệu chuyến bay (Ví dụ: "201") */
+  flightNumber?: string;
+
+  /** Ngày giờ khởi hành (Ví dụ: "2025-04-20T05:00:00") */
+  departDate?: string;
+
+  /** Thông tin dịch vụ bổ trợ của coupon */
+  ancillaryInfo?: string;
+}
+
 /** Thông tin vé xuất (FlightTicket) */
 export interface FlightTicket {
-  [key: string]: unknown;
+  /** Số vé (Ví dụ: "73800213132331") */
+  ticketNumber?: string;
+
+  /** Loại vé: OPEN, EMD, EXCH, VOID, RFND */
+  ticketType?: TicketType;
+
+  /** Loại dịch vụ */
+  serviceType?: string;
+
+  /** Mã dịch vụ: mã SSR với ancillary, số ghế với seat */
+  serviceCode?: string;
+
+  /** Số vé liên quan */
+  relatedNumber?: string;
+
+  /** Loại vé liên quan: ORGN (gốc), EXCH (đổi/xuất lại), RFND (hoàn) */
+  relatedType?: TicketRelatedType;
+
+  /** Ngày giờ xuất vé (Ví dụ: "2025-04-20T05:00:00") */
+  issueDate?: string;
+
+  /** Họ tên đầy đủ của hành khách */
+  fullName?: string;
+
+  /** Tên hành khách */
+  firstName?: string;
+
+  /** Họ hành khách */
+  lastName?: string;
+
+  /** Loại hành khách: ADULT, CHILD, INFANT */
+  travelerType?: TravelerType;
+
+  /** Tóm tắt thông tin vé của hành khách */
+  info?: string;
+
+  /** Giá vé */
+  price?: Price;
+
+  /** Danh sách coupon của vé */
+  couponInfos?: CouponInfo[];
+
+  /** Endorsement */
+  endorsement?: string;
+
+  /** Hình ảnh vé */
+  ticketImage?: string;
+
+  /** Mã định danh hành khách (traveler) gắn với vé */
+  travelerId?: string;
+
+  /** Nếu true, vé đã bị void */
+  voided?: boolean;
 }
 
 /** Thông tin ghi chú (RemarkInfo) */
@@ -285,6 +376,23 @@ export interface Booking {
   airline?: string;
 }
 
+/** Một lý do lỗi trong `error.data.reasons` của Create booking (422 FLIGHT_BOOKING_SomeBookingNotSuccess) */
+export interface BookingErrorReason {
+  /** Mã lỗi thật của booking (Ví dụ: "FLIGHT_BOOKING_OutOfFare") */
+  code: string;
+
+  /** Mô tả lỗi */
+  description?: string;
+
+  /** Dữ liệu kèm theo (thường là null) */
+  data?: unknown;
+}
+
+/** `error.data` của Create booking 422: không cho biết lý do nào ứng với chặng nào */
+export interface BookingErrorData {
+  reasons?: BookingErrorReason[];
+}
+
 /** Dữ liệu booking thành công */
 export interface SuccessBooking {
   /** Danh sách các booking đã được tạo */
@@ -297,6 +405,8 @@ export interface CreatedBooking {
     bookingIndex: number;   // 1-based
     pnrNumber: string;
     totalPrice: number;     // bookings[i].flightInfo.totalPrice
+    /** Giá của booking (specs/price-match.md), để đối chiếu với Retrieve */
+    price: PriceSnapshot;
     status?: string;
     airline?: string;
 }

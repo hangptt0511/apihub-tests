@@ -1,220 +1,109 @@
 import { expect } from '@playwright/test';
-import { logger } from "../utils/logger";
-import { BaseApiResponseWrapper, ApiResponse } from '../core/types';
+import type { ZodTypeAny } from 'zod';
+import { ApiResponse, ExpectedResponse } from '../core/types';
+import { formatZodIssues } from '../utils/zod-helper';
 
 /**
- * Core Framework Layer - Base Assertion Engine cho mọi API
+ * Validator dùng chung cho mọi API có envelope { status, result, error, data }.
+ * TData là kiểu của `data` khi thành công (ví dụ FlightOffer[]).
+ * Lớp con khai báo `name` và `schema`; override `assertUsable` nếu response cần thêm điều kiện mới dùng được.
  */
-export class BaseValidator {
+export abstract class BaseValidator<TData> {
+    protected abstract readonly name: string;
+    /** Không ép khớp TData, để model và schema lệch nhau nhỏ không chặn compile */
+    protected abstract readonly schema: ZodTypeAny;
 
-  /**
-   * Assert HTTP Status Code - dùng hard assert vì đây là điều kiện tiên quyết,
-   * nếu sai thì các bước validate sau (đọc response.data) rất dễ lỗi runtime theo
-   */
-  assertStatusCode<T>(response: ApiResponse<T>, expectedStatus: number, message = 'Xác minh HTTP Status Code') {
-    const actualStatus = this.getEffectiveStatus(response);
+    // ---------- Envelope thành công ----------
 
-    if (actualStatus !== expectedStatus) {
-      logger.error(message, {
-        expectedStatus,
-        actualStatus,
-        httpStatus: response.status,
-        responseBody: response.data,
-      });
+    /** Status sai thì dừng (expect cứng); result / error sai thì ghi lỗi soft */
+    validateEnvelopeSuccess(response: ApiResponse<TData>, expectedStatus = 200): void {
+        expect(Number(response.status), `[${this.name}] status must be ${expectedStatus}`).toBe(expectedStatus);
+        expect.soft(response.result, `[${this.name}] result must be "Succeeded"`).toBe('Succeeded');
+        expect.soft(response.error, `[${this.name}] error must be null`).toBeNull();
     }
 
-    expect(actualStatus, message).toBe(expectedStatus);
-  }
+    // ---------- Envelope lỗi kỳ vọng ----------
 
-  /**
- * Một số API luôn trả HTTP status 200 (transport-level), status nghiệp vụ thật
- * nằm trong body dạng { status, message, isResponseResult: true }.
- * Hàm này chuẩn hoá: nếu body có isResponseResult === true, dùng body.status
- * làm status hiệu lực; ngược lại dùng thẳng HTTP status như bình thường.
- */
-  private getEffectiveStatus<T>(response: ApiResponse<T>): number {
-    const body = response.data as any;
-
-    if (body && typeof body === 'object' && body.isResponseResult === true && typeof body.status === 'number') {
-      return body.status;
-    }
-
-    return response.status;
-  }
-
-  /**
-   * Trích message lỗi, ưu tiên body.message (kiểu API wrap status) trước,
-   * sau đó mới fallback về unwrapEnvelope cũ (kiểu { value: {...} })
-   */
-  private extractErrorMessage<T>(response: ApiResponse<T>): unknown {
-    const body = response.data as any;
-
-    if (body && typeof body === 'object' && body.isResponseResult === true && 'message' in body) {
-      return body.message;
-    }
-
-    return this.unwrapEnvelope(response.data);
-  }
-
-  /**
-   * Assert response lỗi (tổng quát cho mọi status lỗi: 400, 409, 422...)
-   * Tự động unwrap envelope { value: {...} } nếu backend trả về dạng đó
-   */
-  assertErrorResponse<T = Record<string, string[]>>(
-    response: ApiResponse<T>,
-    expectedStatus: number,
-    expectedErrorField?: string,
-    expectedErrorContains?: string
-  ) {
-    this.assertStatusCode(response, expectedStatus);
-
-    const errorValues = this.extractErrorMessage(response);
-
-    if (expectedErrorField && errorValues && typeof errorValues === 'object') {
-      const targetObject = errorValues as Record<string, unknown>;
-      expect.soft(
-        targetObject,
-        `Xác minh có tồn tại trường ${expectedErrorField} trong Response Body`
-      ).toHaveProperty([expectedErrorField]);
-    }
-
-    if (expectedErrorContains) {
-      const actualMessage = typeof errorValues === 'string'
-        ? errorValues
-        : JSON.stringify(errorValues);
-
-      expect.soft(
-        actualMessage,
-        `Xác minh thông báo lỗi trong Response Body`
-      ).toContain(expectedErrorContains);
-    }
-  }
-
-  /**
-   * Assert response thành công (200 OK), trả về data đã kiểm chứng để dùng tiếp
-   */
-  assertSuccess<T = unknown>(response: ApiResponse<T>, expectedName?: string, expectedValue?: string) {
-    this.assertStatusCode(response, 200);
-
-    const actualData = response.data as any;
-
-    if (expectedName) {
-      expect.soft(
-        actualData?.name,
-        `Xác minh dữ liệu trường name trong Response Body`
-      ).toBe(expectedName);
-    }
-
-    if (expectedValue) {
-      expect.soft(
-        actualData?.value,
-        `Xác minh dữ liệu trường value trong Response Body`
-      ).toBe(expectedValue);
-    }
-  }
-
-  /**
-   * Assert Read-Back Search - verify dữ liệu vừa tạo có tìm lại được qua API search
-   * Dùng callback pattern để tái sử dụng cho mọi module mà không cần biết
-   * chi tiết cấu trúc response của từng module
-   */
-  async assertReadBackSearch<TSearchResponse, TItem>(
-    searchApiCall: () => Promise<ApiResponse<TSearchResponse>>,
-    extractItemsFn: (responseData: TSearchResponse) => TItem[],
-    validateItemCallback: (items: TItem[]) => void
-  ): Promise<void> {
-    const searchResponse = await searchApiCall();
-
-    if (searchResponse.status !== 200) {
-      logger.error('Goi API tìm kiếm bản ghi vừa tạo không thành công', {
-        expectedStatus: 200,
-        actualStatus: searchResponse.status,
-        responseBody: searchResponse.data,
-      });
-    }
-     if (!searchResponse.data || searchResponse.data === 0) {
-        throw new Error('[FlightSearchValidator] Danh sách flight offer đang rỗng');
-    }
-
-    const items = extractItemsFn(searchResponse.data);
-    logger.debug('Kết quả tìm kiếm bản ghi vừa tạo qua API', { itemCount: items.length });
-
-    // Uỷ quyền cho module cụ thể validate chi tiết từng item
-    validateItemCallback(items);
-  }
-
-  /**
- * @param actual - object lấy từ response (kiểu TActual, vd item search)
- * @param expected - object chứa field kỳ vọng (kiểu TExpected, vd payload gốc) -
- *   không cần cùng type với actual, chỉ cần các field trùng tên được so sánh,
- *   field nào có trong expected nhưng không có trong actual sẽ bị bỏ qua khi so sánh
- *   (đã xử lý ở logic bên trong, không tính là mismatch)
- */
-  assertMatchPayload<TActual extends object, TExpected extends object>(
-    actual: TActual | undefined,
-    expected: Partial<TExpected>,
-    label: string,
-    excludeFields: Array<keyof TExpected> = []
-  ): void {
-    if (!actual) return;
-
-    const mismatchedFields: Array<{ field: string; expected: unknown; actual: unknown }> = [];
-
-    for (const key of Object.keys(expected) as Array<keyof TExpected>) {
-      if (excludeFields.includes(key)) continue;
-
-      const expectedValue = expected[key];
-      // actual có thể không có field này (TActual và TExpected khác cấu trúc) -> ép kiểu tra cứu bằng key chung
-      const actualValue = (actual as Record<string, unknown>)[key as string];
-
-      if (!this.isEqual(expectedValue, actualValue)) {
-        mismatchedFields.push({ field: String(key), expected: expectedValue, actual: actualValue });
-      }
-    }
-
-    if (mismatchedFields.length > 0) {
-      logger.error(`${label} - có trường không trùng khớp`, { mismatchedFields });
-    }
-
-    expect.soft(
-      mismatchedFields,
-      `${label} - các trường không trùng khớp: ${JSON.stringify(mismatchedFields, null, 2)}`
-    ).toEqual([]);
-  }
-
-  /**
-     * So sánh 2 giá trị, hỗ trợ so sánh object/array lồng nhau và tự động chuẩn hóa định dạng ngày tháng ISO 8601
+    /**
+     * Kiểm response lỗi theo ExpectedResponse: status (cứng), result, error.code, error.data, data === null (soft).
+     * Không kiểm error.message và traceId.
+     * error.data: kiểm Array.isArray trước, không phải mảng thì ghi một lỗi soft và bỏ qua includes.
+     * Thông tin lỗi (status, code, data) không gắn annotation: recorder in dòng expect / actual
+     * trong khối log khi test fail (specs/test-logging.md mục 6.3).
      */
-  private isEqual(a: unknown, b: unknown): boolean {
-    if (a === b) return true;
-    if (typeof a !== typeof b) return false;
+    validateExpectedError(
+        response: ApiResponse<unknown>,
+        expected: ExpectedResponse,
+        tag: string,
+    ): void {
+        const status = Number(response.status);
+        const errorData = response.error?.data;
+        const isArray = Array.isArray(errorData);
+        const expectedCodes = expected.data ?? [];
 
-    // Xử lý đặc thù cho chuỗi ngày tháng (Date string vs ISO 8601 full string)
-    if (typeof a === 'string' && typeof b === 'string') {
-      const isDateA = /^\d{4}-\d{2}-\d{2}/.test(a);
-      const isDateB = /^\d{4}-\d{2}-\d{2}/.test(b);
+        const softChecks: { ok: boolean; message: string }[] = [
+            {
+                ok: response.result === 'Failed',
+                message: `${tag}: result must be "Failed", got ${JSON.stringify(response.result)}`,
+            },
+            ...(expected.code === undefined
+                ? []
+                : [{
+                    ok: response.error?.code === expected.code,
+                    message: `${tag}: error.code must be "${expected.code}", got ${JSON.stringify(response.error?.code ?? null)}`,
+                }]),
+            ...(expectedCodes.length === 0
+                ? []
+                : isArray
+                    ? expectedCodes.map((code) => ({
+                        ok: (errorData as unknown[]).includes(code),
+                        message: `${tag}: error.data must contain "${code}", got ${JSON.stringify(errorData)}`,
+                    }))
+                    : [{
+                        ok: false,
+                        message: `${tag}: error.data must be an array, got ${errorData === null ? 'null' : typeof errorData} ${JSON.stringify(errorData ?? null)}`,
+                    }]),
+            {
+                ok: response.data === null,
+                message: `${tag}: data must be null, got ${JSON.stringify(response.data)}`,
+            },
+        ];
 
-      if (isDateA && isDateB) {
-        // Cắt chuỗi lấy phần ngày-tháng-năm (YYYY-MM-DD) để so sánh tương đương
-        return a.split('T')[0] === b.split('T')[0];
-      }
+        expect(status, `${tag}: status must be ${expected.status}, got ${status}`).toBe(expected.status);
+        for (const check of softChecks) {
+            expect.soft(check.ok, check.message).toBe(true);
+        }
     }
 
-    if (typeof a === 'object' && a !== null && b !== null) {
-      return JSON.stringify(a) === JSON.stringify(b);
+    // ---------- Schema ----------
+
+    /** Ném lỗi liệt kê toàn bộ field sai, không chỉ field sai đầu tiên */
+    validateSchema(response: ApiResponse<TData>): void {
+        const result = this.schema.safeParse(response.data);
+
+        if (!result.success) {
+            throw new Error(
+                `[${this.name}] Schema validation failed:\n${formatZodIssues(result.error, response.data)}`,
+            );
+        }
     }
 
-    return false;
-  }
+    /** Như validateSchema, và yêu cầu data không null, không phải mảng rỗng, qua được assertUsable */
+    validateSchemaNotEmpty(response: ApiResponse<TData>): TData {
+        this.validateSchema(response);
 
-  /**
-   * Một số API trả lỗi/dữ liệu dạng envelope { value: {...} },
-   * một số trả thẳng object - hàm này chuẩn hoá về 1 dạng duy nhất
-   */
-  private unwrapEnvelope<T>(body: BaseApiResponseWrapper<T> | T): unknown {
-    if (body && typeof body === 'object' && 'value' in body) {
-      return (body as BaseApiResponseWrapper<T>).value;
+        const data = response.data;
+        if (data == null || (Array.isArray(data) && data.length === 0)) {
+            throw new Error(`[${this.name}] data is empty`);
+        }
+
+        this.assertUsable(data);
+        return data;
     }
-    return body;
-  }
+
+    /**
+     * Điều kiện để response dùng được cho bước sau, ngoài schema (model để nhiều field optional).
+     * Mặc định không kiểm thêm. Lớp con override và throw Error có prefix `[name]` khi thiếu.
+     */
+    protected assertUsable(_data: TData): void {}
 }

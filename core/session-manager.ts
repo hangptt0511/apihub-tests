@@ -61,8 +61,6 @@ export class SessionManager {
         fs.writeFileSync(sessionPath, JSON.stringify(session, null, 2));
 
         this.cache.set(role, session);
-
-        logger.success('Đã lưu session thành công', { role, path: sessionPath });
         return session;
     }
 
@@ -93,7 +91,7 @@ export class SessionManager {
         
         let loginRequest = getCredentials(role);
         if (session && !this.isExpired(session.refreshExpiresAt)) {
-            logger.debug('Access token hết hạn, đang refresh', { role });
+            logger.debug('Access token expired, refreshing', { role });
             try {
                 let refreshTokenRequest = {
                     refreshToken: session.refreshToken,
@@ -105,15 +103,15 @@ export class SessionManager {
                     return this.save(role, res.data);
                 }
             } catch (error) {
-                logger.warn('Refresh token thất bại', { role, error: String(error) });
+                logger.warn('[SESSION] Refresh token failed', { role, error: String(error) });
             }
-            logger.warn('Refresh không thành công, đăng nhập lại', { role });
+            logger.warn('[SESSION] Refresh unsuccessful, logging in again', { role });
         }
 
-        logger.debug('Đang đăng nhập', { role });
+        logger.debug('Logging in', { role });
         const res = await auth.login(loginRequest);
         if (!res.data) {
-            throw new Error(`[SessionManager] Login thất bại cho role "${role}"`);
+            throw new Error(`[SessionManager] Login failed for role "${role}"`);
         }
         return this.save(role, res.data);
     }
@@ -131,15 +129,15 @@ export class SessionManager {
             session = JSON.parse(fs.readFileSync(sessionPath, 'utf-8')) as Session;
         } catch (error) {
             throw new Error(
-                `[SessionManager] Không đọc/parse được file session.\nFile: ${sessionPath}\nLỗi: ${error}`
+                `[SessionManager] Cannot read/parse session file.\nFile: ${sessionPath}\nError: ${error}`
             );
         }
 
         if (!session.accessToken) {
-            throw new Error(`[SessionManager] Không tìm thấy accessToken cho role "${role}"`);
+            throw new Error(`[SessionManager] No accessToken found for role "${role}"`);
         }
 
-        logger.debug('Đã tải session từ file', { role });
+        logger.debug('Loaded session from file', { role });
         return session;
     }
 

@@ -8,3 +8,8 @@ playwright-report/
 
 # Authentication state & session
 playwright/.auth/
+
+# Claude Code & docs nội bộ
+CLAUDE.md
+specs/
+.claude/

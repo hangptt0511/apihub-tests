@@ -27,7 +27,7 @@ export interface VerifyOptions {
   requireAllFields?: boolean;
 }
 
-export const NOT_FOUND_ON_UI = '(không tìm thấy trên UI)';
+export const NOT_FOUND_ON_UI = '(not found on UI)';
 
 const hasOwn = (obj: object, key: string) => Object.prototype.hasOwnProperty.call(obj, key);
 
@@ -84,11 +84,11 @@ export async function collectMismatches<T extends object>(
 
 /** Tạo thông báo lỗi dễ đọc cho danh sách chỗ lệch */
 export function formatMismatches(mismatches: FieldMismatch[]): string {
-  if (mismatches.length === 0) return 'Dữ liệu khớp kỳ vọng';
+  if (mismatches.length === 0) return 'Data matches expected';
   const lines = mismatches.map(
-    m => `  - [${m.column}] kỳ vọng "${m.expected}" nhưng thực tế "${m.actual}"`,
+    m => `  - [${m.column}] expected "${m.expected}" but actual "${m.actual}"`,
   );
-  return `Có ${mismatches.length} field hiển thị sai dữ liệu:\n${lines.join('\n')}`;
+  return `${mismatches.length} field(s) display wrong data:\n${lines.join('\n')}`;
 }
 
 /** Fail test nếu còn chỗ lệch, thông báo liệt kê toàn bộ field sai */

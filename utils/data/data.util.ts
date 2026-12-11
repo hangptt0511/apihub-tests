@@ -9,7 +9,7 @@ export function ensureHas<T extends object, K extends keyof T>(
 ): T & Required<Pick<T, K>> {
     const missing = keys.filter((k) => data[k] === undefined);
     if (missing.length > 0) {
-        throw new Error(`[${source}] Data thiếu field: ${missing.map(String).join(', ')}`);
+        throw new Error(`[${source}] Data missing field: ${missing.map(String).join(', ')}`);
     }
     return data as T & Required<Pick<T, K>>;
 }

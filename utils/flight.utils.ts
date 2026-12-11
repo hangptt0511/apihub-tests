@@ -9,6 +9,11 @@ import type * as CP_MODELS from '../models/confirm-price.model';
 import { AncillarySelection } from '../models/ancillary-offer.model';
 import type { FlightContext } from '../core/flight-context';
 import type * as FO_MODELS from '../models/flight-order.model';
+import type * as BR_MODELS from '../models/booking-retrieve.model';
+import type * as TI_MODELS from '../models/ticket-issue.model';
+import { TravelerType, type SeatStatusCode, type SeatType } from '../models/enums';
+import type { PriceSnapshot } from '../models/price.model';
+import { snapshotOfFareOption } from './price.util';
 
 // =====================================================================
 // CHUNG
@@ -29,9 +34,53 @@ export const toArray = <T>(v: T | T[] | undefined | null): T[] =>
 /** Làm tròn 2 chữ số để so sánh tiền, tránh lỗi số thực */
 export const round2 = (n: number): number => Math.round(n * 100) / 100;
 
+/**
+ * Tag booking trong message (specs/test-logging.md mục 5.7): `Booking (ABC123)`.
+ * Thiếu PNR (chỉ ở Create booking) thì dùng thứ tự trong bookings[], từ 1: `Booking (#1)`.
+ */
+export const bookingTag = (pnrNumber: string | null | undefined, index?: number): string =>
+    `Booking (${pnrNumber?.trim() || `#${index ?? '-'}`})`;
+
+/**
+ * Message so một giá của bước này với giá của bước trước (mục 5.7):
+ * `<tag>: create 4236781 != confirm 4247681 (diff -10900)`. diff = thực tế − kỳ vọng, luôn có dấu.
+ */
+export const priceMismatchMessage = (
+    tag: string,
+    step: string,
+    actual: number,
+    source: string,
+    expected: number,
+): string => {
+    const diff = round2(actual - expected);
+    return `${tag}: ${step} ${round2(actual)} != ${source} ${round2(expected)} (diff ${diff >= 0 ? '+' : ''}${diff})`;
+};
+
 /** Tổng price.total của một danh sách (fare, seat, ancillary) */
 export const sumPrices = (items: { price?: Price }[]): number =>
     round2(items.reduce((s, x) => s + (x.price?.total ?? 0), 0));
+
+/** Tổng thuế của price: taxes là số hoặc mảng { amount } */
+export const taxesOf = (price?: Price): number => {
+    const taxes = price?.taxes;
+    if (Array.isArray(taxes)) return round2(taxes.reduce((s, t) => s + (t?.amount ?? 0), 0));
+    return round2(taxes ?? 0);
+};
+
+/** Giá fare suy từ thành phần: base + taxes + serviceFee - commission - discount (thiếu thành phần tính là 0) */
+export const fareTotalOf = (price?: Price): number =>
+    round2(
+        (price?.base ?? 0) +
+            taxesOf(price) +
+            (price?.serviceFee ?? 0) -
+            (price?.commission ?? 0) -
+            (price?.discount ?? 0),
+    );
+
+/** Mô tả thành phần giá fare cho message lỗi */
+export const fareComponentsOf = (price?: Price): string =>
+    `base ${price?.base ?? '-'}, taxes ${taxesOf(price)}, serviceFee ${price?.serviceFee ?? '-'}, ` +
+    `commission ${price?.commission ?? '-'}, discount ${price?.discount ?? '-'}`;
 
 // =====================================================================
 // FLIGHT SEARCH
@@ -95,6 +144,74 @@ export function selectOffers(
     });
 }
 
+/**
+ * Khoá chuyến bay của offer cho một chặng: số hiệu + giờ đi của từng segment, ví dụ `VU113@2026-12-27T20:00`.
+ * flightOfferId đổi theo mỗi lần search nên không dùng để loại chuyến đã thất bại giữa các lần search.
+ */
+export function offerFlightKey(offer: FlightOffer, dest: OriginDestination): string {
+    const itinerary = offer.itineraries?.find((it) => isItineraryMatch(it, dest));
+    return itinerary ? itineraryFlightKey(itinerary) : '';
+}
+
+/** Khoá chuyến bay của một itinerary (search hoặc booking): giờ đi "2026-10-21 07:10:00" và "2026-10-21T07:10:00" như nhau */
+export function itineraryFlightKey(itinerary: {
+    segments?: { carrierCode?: string; flightNumber?: string; departure?: { at?: string } }[];
+}): string {
+    return (itinerary.segments ?? [])
+        .map((s) => `${s.carrierCode ?? ''}${s.flightNumber ?? ''}@${(s.departure?.at ?? '').replace(' ', 'T').slice(0, 16)}`)
+        .join('+');
+}
+
+/**
+ * Tối đa `max` offer ứng viên cho từng chặng, theo thứ tự trong response, bỏ chuyến có khoá trong `exclude`.
+ * Phần tử i ứng với originDestinations[i]; `tripIndexes[i]` là tripIndex gốc của chặng đó
+ * (search lại riêng chặng lỗi thì request chỉ có chặng đó, nhưng tripIndex vẫn theo scenario). Mặc định i + 1.
+ */
+export function selectOfferCandidates(
+    offers: FlightOffer[],
+    request: FS_MODELS.FlightSearchRequest,
+    options: {
+        criteriaPerTrip?: SelectionCriteria[];
+        tripIndexes?: number[];
+        exclude?: ReadonlySet<string>;
+        max: number;
+    },
+): TripCandidate[][] {
+    const { criteriaPerTrip = [], tripIndexes, exclude, max } = options;
+    return request.originDestinations.map((dest, index) =>
+        findOffersForTrip(offers, dest, criteriaPerTrip[index] ?? {})
+            .filter((offer) => !exclude?.has(offerFlightKey(offer, dest)))
+            .slice(0, max)
+            .map((offer) => ({
+                tripIndex: tripIndexes?.[index] ?? index + 1,
+                flightOfferId: offer.flightOfferId,
+                sessionKey: offer.sessionKey,
+                fareOptionId: offer.fareOptions?.[0]?.fareOptionId ?? '',
+                airline: offer.selectedValidatingAirlineCode ?? '',
+                provider: offer.provider,
+                flightKey: offerFlightKey(offer, dest),
+                itineraryId: offer.itineraries?.find((it) => isItineraryMatch(it, dest))?.id,
+                fareOption: offer.fareOptions?.[0],
+                price: snapshotOfFareOption(offer.fareOptions?.[0] ?? {}),
+            })),
+    );
+}
+
+/**
+ * Ứng viên của một chặng: TripSelection kèm khoá chuyến để loại trừ khi thất bại,
+ * id itinerary của chặng trong offer (offer gộp nhiều chặng dùng để tách ghế / dịch vụ theo chặng),
+ * fareOption đã chọn (kiểm công thức giá) và giá của nó (so với Confirm price, specs/price-match.md)
+ */
+export type TripCandidate = TripSelection & {
+    flightKey: string;
+    itineraryId?: string;
+    fareOption?: FS_MODELS.FareOption;
+    price: PriceSnapshot;
+};
+
+/** Khoá offer, giống cách ConfirmPrice gộp flightOfferRequest */
+export const offerKeyOf = (trip: TripSelection): string => `${trip.sessionKey}|${trip.flightOfferId}|${trip.fareOptionId}`;
+
 /** Dựng FlightOfferIdentification dùng chung cho seat và ancillary */
 function toOfferIdentification(trip: TripSelection) {
     return {
@@ -108,10 +225,8 @@ function toOfferIdentification(trip: TripSelection) {
 // SEAT OFFER
 // =====================================================================
 
-/** Mã ghế trống theo model: F = khả dụng, O/null = không khả dụng */
-export const AVAILABLE_SEAT_STATUS = 'F';
-export const KNOWN_SEAT_TYPES = ['EE', 'LR', 'BB', 'BF', 'OW', 'NE', 'WI', 'NO', 'IIF', 'AS'];
-export const KNOWN_SEAT_STATUS = ['O', 'F'];
+/** Mã ghế trống theo model: F = khả dụng, O/null = không khả dụng (danh sách mã: SEAT_STATUS_CODES) */
+export const AVAILABLE_SEAT_STATUS: SeatStatusCode = 'F';
 
 /** Ghế trống và đủ thông tin để chọn ở API sau */
 export type SelectableSeat = SeatOffer & {
@@ -139,13 +254,62 @@ export function allSeatOffers(data: SeatOfferResponse): SeatOffer[] {
     return (data.cabinCompartments ?? []).flatMap((c) => c.seatOffers ?? []);
 }
 
-/** Ghế trống, theo đúng thứ tự trong response (giống Postman) */
-export function collectSelectableSeats(data: SeatOfferResponse): SelectableSeat[] {
-    return allSeatOffers(data).filter(isSelectableSeat);
+/**
+ * Ghế trống, theo đúng thứ tự trong response (giống Postman).
+ * `itineraryId`: chỉ lấy ghế của itinerary này (offer gộp nhiều chặng trả ghế của mọi chặng trong một response)
+ */
+export function collectSelectableSeats(data: SeatOfferResponse, itineraryId?: string): SelectableSeat[] {
+    return allSeatOffers(data)
+        .filter(isSelectableSeat)
+        .filter((s) => !itineraryId || s.itineraryId === itineraryId);
 }
 
-export function pickSeats(seats: SelectableSeat[], count: number, start: number): SeatSelection[] {
-    return seats.slice(start, start + count).map((s, i) => ({
+/** Danh sách bắt đầu từ vị trí `start`, hết thì quay về đầu (test chạy song song chọn ghế khác nhau mà không thiếu ghế) */
+const rotate = <T>(list: T[], start: number): T[] => {
+    if (list.length === 0) return [];
+    const from = start % list.length;
+    return [...list.slice(from), ...list.slice(0, from)];
+};
+
+/**
+ * Gán ghế cho `count` vị trí (vị trí i ứng với {{rowNumber<chặng>i+1}}), không assert.
+ * `seatTypes[i]`: loại ghế bắt buộc của vị trí i (ví dụ IIF cho người lớn có em bé đi kèm); trống = ghế nào cũng được.
+ * Vị trí có loại bắt buộc chọn trước, vị trí còn lại ưu tiên ghế không thuộc loại bắt buộc để không chiếm ghế IIF.
+ * Không đủ ghế thì trả undefined.
+ */
+export function assignSeats(
+    seats: SelectableSeat[],
+    count: number,
+    start: number,
+    seatTypes: readonly (SeatType | undefined)[] = [],
+): SelectableSeat[] | undefined {
+    const ordered = rotate(seats, start);
+    const reserved = new Set(seatTypes.filter(Boolean).map(String));
+    const used = new Set<SelectableSeat>();
+    const result: SelectableSeat[] = [];
+    const slots = Array.from({ length: count }, (_, i) => i);
+
+    // Vị trí có loại ghế bắt buộc
+    for (const i of slots.filter((i) => seatTypes[i])) {
+        const seat = ordered.find((s) => !used.has(s) && String(s.seatType ?? '') === String(seatTypes[i]));
+        if (!seat) return undefined;
+        used.add(seat);
+        result[i] = seat;
+    }
+    // Vị trí còn lại: ưu tiên ghế không thuộc loại bắt buộc, hết mới lấy
+    for (const i of slots.filter((i) => !seatTypes[i])) {
+        const seat =
+            ordered.find((s) => !used.has(s) && !reserved.has(String(s.seatType ?? ''))) ??
+            ordered.find((s) => !used.has(s));
+        if (!seat) return undefined;
+        used.add(seat);
+        result[i] = seat;
+    }
+    return result;
+}
+
+export function pickSeats(seats: SelectableSeat[]): SeatSelection[] {
+    return seats.map((s, i) => ({
         seatIndex: i + 1,
         itineraryId: s.itineraryId,
         segmentId: s.segmentId,
@@ -176,7 +340,7 @@ export function pickSeatsForCase(
   const free = slice.filter((s) => s.available).map((s) => s.code);
 
   if (free.length < passengers) {
-    throw new Error(`Case #${caseIndex}: lát ghế không đủ (cần ${passengers}, còn ${free.length}). Tăng SEATS_PER_CASE hoặc đổi offer.`);
+    throw new Error(`Case #${caseIndex}: not enough seats in slice (need ${passengers}, have ${free.length}). Increase SEATS_PER_CASE or change offer.`);
   }
   return free.slice(0, passengers);
 }
@@ -198,7 +362,12 @@ export interface AncillaryFilter {
 }
 
 /** Offer đủ thông tin để mua ở confirm price */
-export type SelectableAncillary = AncillaryOffer & { id: string; itineraryId: string; category: NonNullable<AncillaryOffer['category']> };
+export type SelectableAncillary = AncillaryOffer & {
+    id: string;
+    itineraryId: string;
+    category: string;
+    travelerType?: TravelerType | null;
+};
 
 export function isSelectableAncillary(offer: AncillaryOffer): offer is SelectableAncillary {
     return !!offer.id?.trim() && !!offer.itineraryId?.trim() && !!offer.category;
@@ -210,6 +379,7 @@ export function pickAncillaries(offers: SelectableAncillary[], count: number): A
         category: String(o.category),
         itineraryId: o.itineraryId,
         segmentId: o.segmentId,
+        travelerType: o.travelerType ?? undefined,
     }));
 }
 
@@ -275,16 +445,16 @@ export function buildConfirmPriceRequest(
 ): CP_MODELS.ConfirmPriceRequest {
     const { travelers, contact, includeSeats = true, includeAncillaries = true } = options;
 
-    if (travelers.length === 0) throw new Error('buildConfirmPriceRequest: travelers đang rỗng');
+    if (travelers.length === 0) throw new Error('buildConfirmPriceRequest: travelers is empty');
 
     const trips = context.all();
-    if (trips.length === 0) throw new Error('buildConfirmPriceRequest: context chưa có chuyến bay nào, hãy search và lưu trước');
+    if (trips.length === 0) throw new Error('buildConfirmPriceRequest: context has no flight, search and store first');
 
     const travelerIds = travelers.map((t) => t.id);
     const groups = new Map<string, CP_MODELS.FlightOfferRequest>();
 
     for (const trip of trips) {
-        const groupKey = `${trip.sessionKey}|${trip.flightOfferId}|${trip.fareOptionId}`;
+        const groupKey = offerKeyOf(trip);
         let fo = groups.get(groupKey);
         if (!fo) {
             fo = {
@@ -301,7 +471,7 @@ export function buildConfirmPriceRequest(
             const ids = options.seatTravelerIds ?? travelerIds;
             if (seats.length > ids.length) {
                 throw new Error(
-                    `Chặng ${trip.tripIndex}: có ${seats.length} ghế nhưng chỉ có ${ids.length} travelerId để gán`,
+                    `Trip ${trip.tripIndex}: ${seats.length} seats but only ${ids.length} travelerId to assign`,
                 );
             }
 
@@ -387,5 +557,40 @@ export function buildFlightOrderRequest(
         ...(options.showTicketFace !== undefined && { showTicketFace: options.showTicketFace }),
         ...(extendSessionTtl !== undefined && { extendSessionTtl }),
         ...(splitFlight !== undefined && { splitFlight }),
+    };
+}
+// =====================================================================
+// RETRIEVE + TICKET ISSUE
+// =====================================================================
+
+/** Request Retrieve cho một booking đã tạo. Thiếu hãng thì throw (API bắt buộc airline) */
+export function buildRetrieveRequest(booking: FO_MODELS.CreatedBooking): BR_MODELS.BookingRetrieveRequest {
+    if (!booking.airline) {
+        throw new Error(`[TicketFlow] ${bookingTag(booking.pnrNumber)} has no airline, cannot call Retrieve`);
+    }
+    return { pnrNumber: booking.pnrNumber, airline: booking.airline };
+}
+
+/**
+ * Request xuất vé từ kết quả Retrieve: confirmPrice = tổng flightInfo.totalPrice + currency của booking,
+ * orderNumber lấy từ Retrieve (thiếu thì bỏ qua, field không bắt buộc).
+ */
+export function buildTicketIssueRequest(
+    retrieveReq: BR_MODELS.BookingRetrieveRequest,
+    booking: BR_MODELS.BookingRetrieveResponse,
+): TI_MODELS.TicketIssueRequest {
+    const infos = toArray(booking.flightInfo);
+    const currency = infos.find((f) => f.currency)?.currency;
+    if (!currency) {
+        throw new Error(`[TicketFlow] ${bookingTag(retrieveReq.pnrNumber)}: Retrieve returned no currency, cannot build confirmPrice`);
+    }
+    return {
+        pnrNumber: retrieveReq.pnrNumber,
+        airline: retrieveReq.airline,
+        confirmPrice: {
+            totalAmount: round2(infos.reduce((s, f) => s + (f.totalPrice ?? 0), 0)),
+            currency,
+        },
+        ...(booking.orderNumber ? { orderNumber: booking.orderNumber } : {}),
     };
 }

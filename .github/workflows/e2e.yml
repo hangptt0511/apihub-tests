@@ -109,14 +109,6 @@ jobs:
           path: playwright-report/
           retention-days: 7
 
-      - name: Upload traces and screenshots
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-results
-          path: test-results/
-          retention-days: 7
-
       - name: Disconnect WireGuard
         if: always()
         run: sudo wg-quick down wg0 || true

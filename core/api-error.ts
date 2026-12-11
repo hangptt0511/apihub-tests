@@ -28,7 +28,7 @@ export class ApiError extends Error {
 
         super(
             options.message ??
-            `${options.method} ${options.url} thất bại với status ${options.status}`
+            `${options.method} ${options.url} failed with status ${options.status}`
         );
 
         this.name = "ApiError";
@@ -42,33 +42,5 @@ export class ApiError extends Error {
         // Cần thiết khi extends built-in class (Error) và compile target ES5/ES6
         // để instanceof ApiError hoạt động đúng
         Object.setPrototypeOf(this, ApiError.prototype);
-    }
-
-    /**
-     * Chuỗi log ngắn gọn, dùng để in ra console/logger khi lỗi xảy ra
-     */
-    public summary(): string {
-        return [
-            "========== LỖI GỌI API ==========",
-            `Method  : ${this.method}`,
-            `URL     : ${this.url}`,
-            `Status  : ${this.status}`,
-            `Response: ${JSON.stringify(this.response)}`,
-            "=================================="
-        ].join("\n");
-    }
-
-    /**
-     * Object đầy đủ để attach vào Playwright report hoặc ghi log dạng JSON
-     */
-    public toJSON() {
-        return {
-            method: this.method,
-            url: this.url,
-            status: this.status,
-            message: this.message,
-            request: this.request,
-            response: this.response
-        };
     }
 }

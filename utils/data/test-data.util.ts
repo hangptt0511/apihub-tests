@@ -1,4 +1,4 @@
-import { DateUtil, Weekday } from '@utils/data/date.util';
+import { DateUtil, Weekday } from '../data/date.util';
 
 // ═══════════════ Sinh id cho bộ test case ═══════════════
 
@@ -6,7 +6,7 @@ import { DateUtil, Weekday } from '@utils/data/date.util';
 export const withIds = <T extends { id: string }>(prefix: string, cases: Omit<T, 'id'>[]): T[] => {
     const result = cases.map((c, i) => ({ ...c, id: `${prefix}_${String(i + 1).padStart(2, '0')}` }) as T);
     const ids = result.map((c) => c.id);
-    if (new Set(ids).size !== ids.length) throw new Error(`Trùng id test case (${prefix})`);
+    if (new Set(ids).size !== ids.length) throw new Error(`Duplicate test case id (${prefix})`);
     return result;
 };
 

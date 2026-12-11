@@ -4,11 +4,14 @@ import { z } from 'zod';
 const optional = <T extends z.ZodTypeAny>(schema: T) => schema.nullish();
 
 // taxes có thể là number (model) hoặc mảng {amount} (response search), cho phép cả hai
-const PriceSchema = z.object({
+export const PriceSchema = z.object({
     currency: optional(z.string()),
     total: optional(z.number()),
     base: optional(z.number()),
     taxes: optional(z.union([z.number(), z.array(z.object({ amount: z.number() }).passthrough())])),
+    serviceFee: optional(z.number()),
+    commission: optional(z.number()),
+    discount: optional(z.number()),
 }).passthrough();
 
 const FareSchema = z.object({
@@ -46,7 +49,7 @@ const AncillarySchema = z.object({
     freeText: optional(z.string()),
 }).passthrough();
 
-const FlightInfoSchema = z.object({
+export const FlightInfoSchema = z.object({
     triptype: optional(z.string()),
     itineraries: optional(z.array(z.object({}).passthrough())),
     currency: optional(z.string()),
@@ -63,10 +66,44 @@ const FlightInfoSchema = z.object({
     availableCredit: optional(z.union([z.number(), z.string()])),
 }).passthrough();
 
-const TravelerInfoSchema = z.object({
+export const TravelerInfoSchema = z.object({
     id: z.string(),
     associatedAdultId: optional(z.string()),
     ticketNo: optional(z.string()),
+}).passthrough();
+
+const CouponInfoSchema = z.object({
+    airline: optional(z.string()),
+    operator: optional(z.string()),
+    fareClass: optional(z.string()),
+    fareBasis: optional(z.string()),
+    startPoint: optional(z.string()),
+    endPoint: optional(z.string()),
+    flightNumber: optional(z.string()),
+    departDate: optional(z.string()),
+    ancillaryInfo: optional(z.string()),
+}).passthrough();
+
+/** FlightTicket. Hiện chỉ dùng cho response huỷ; tickets của Create booking vẫn để object tự do */
+export const FlightTicketSchema = z.object({
+    ticketNumber: optional(z.string()),
+    ticketType: optional(z.string()),      // TicketType: dùng string, không dùng enum
+    serviceType: optional(z.string()),
+    serviceCode: optional(z.string()),
+    relatedNumber: optional(z.string()),
+    relatedType: optional(z.string()),
+    issueDate: optional(z.string()),
+    fullName: optional(z.string()),
+    firstName: optional(z.string()),
+    lastName: optional(z.string()),
+    travelerType: optional(z.string()),
+    info: optional(z.string()),
+    price: optional(PriceSchema),
+    couponInfos: optional(z.array(CouponInfoSchema)),
+    endorsement: optional(z.string()),
+    ticketImage: optional(z.string()),
+    travelerId: optional(z.string()),
+    voided: optional(z.boolean()),
 }).passthrough();
 
 const BookingSchema = z.object({
@@ -88,6 +125,15 @@ const BookingSchema = z.object({
     ticketFace: optional(z.string()),
     systemStatus: optional(z.string()),
     airline: optional(z.string()),
+}).passthrough();
+
+/** error.data của Create booking 422 (BookingErrorData): danh sách lý do lỗi, không gắn với chặng */
+export const BookingErrorDataSchema = z.object({
+    reasons: optional(z.array(z.object({
+        code: z.string(),
+        description: optional(z.string()),
+        data: z.unknown().optional(),
+    }).passthrough())),
 }).passthrough();
 
 export const SuccessBookingSchema = z.object({

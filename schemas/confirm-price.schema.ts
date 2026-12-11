@@ -9,6 +9,9 @@ const PriceSchema = z.object({
     total: optional(z.number()),
     base: optional(z.number()),
     taxes: optional(z.union([z.number(), z.array(z.object({ amount: z.number() }).passthrough())])),
+    serviceFee: optional(z.number()),
+    commission: optional(z.number()),
+    discount: optional(z.number()),
 }).passthrough();
 
 const ItinerarySchema = z.object({

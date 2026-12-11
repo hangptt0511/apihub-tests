@@ -1,5 +1,3 @@
-import { CleanupOptions } from "../utils/cleanup.util";
-
 // Kiểu dữ liệu hợp lệ cho từng giá trị Query Param
 export type QueryParamValue =
     | string
@@ -112,15 +110,32 @@ export interface BaseApiResponseWrapper<T = any> {
     /** Hỗ trợ các trường bổ sung linh hoạt từ Backend */
     [key: string]: unknown;
 }
-export interface Deletable {
-    delete(id: string): Promise<ApiResponse<unknown>>;
+/** Response lỗi kỳ vọng của một API (negative case, Spec B). Không kiểm `message` */
+export interface ExpectedResponse {
+    status: number;
+    code?: string;
+    message?: string;
+    data?: string[];
 }
 
-export interface Revokeable {
-    revoke(options: CleanupOptions): Promise<ApiResponse<unknown>>;
+/** Tham số tạo ApiError (xem core/api-error.ts) */
+export interface ApiErrorOptions {
+    method: string;
+    url: string;
+    /** 0 = lỗi network/connection, > 0 = mã HTTP thật */
+    status: number;
+    request?: unknown;
+    response?: unknown;
+    message?: string;
 }
 
-export interface Register {
-    (id: string | undefined, service: Deletable, action?: 'delete'): void;
-    (id: string | undefined, service: Revokeable, action: 'revoke'): void;
+// Cleanup dữ liệu (fixture registerCreatedId)
+
+/** Booking đã tạo, cần huỷ ở teardown (khớp BookingCancellationRequest) */
+export interface CreatedBookingRef {
+    pnrNumber: string;
+    airline: string;
 }
+
+/** Đăng ký PNR vừa tạo để fixture huỷ ở teardown. PNR rỗng / đã đăng ký thì bỏ qua */
+export type RegisterCreatedId = (booking: CreatedBookingRef) => void;

@@ -1,4 +1,5 @@
 import { Gender, NameTitle, TravelerType, TripType, AncillaryCategory, SplitBookingReason, SeatClass } from "./enums";
+import type { PriceSnapshot } from "./price.model";
 
 /** Họ tên chi tiết (dùng cho cả hành khách và người liên hệ) */
 export interface Name {
@@ -92,7 +93,14 @@ export interface Price {
   currency?: string;
   total?: number;
   base?: number;
-  taxes?: number;
+  /** Thuế: model ghi number, response từng trả mảng { amount } */
+  taxes?: number | { amount?: number }[];
+  /** Phí dịch vụ của Enviet (fare: total = base + taxes + serviceFee - commission - discount) */
+  serviceFee?: number;
+  /** Hoa hồng của Enviet (trừ vào total của fare) */
+  commission?: number;
+  /** Số tiền giảm khi áp mã khuyến mãi (trừ vào total của fare) */
+  discount?: number;
   [key: string]: unknown;
 }
 
@@ -250,5 +258,7 @@ export interface ConfirmedQuotation {
   quotationIndex: number;   // 1-based
   sessionKey?: string;      // flightItem.sessionKey (current_flightSessionKey của Postman)
   totalPrice: number;       // flightInfo.totalPrice
+  /** Giá của quotation (specs/price-match.md), để đối chiếu với Search và Create booking */
+  price: PriceSnapshot;
   currency?: string;
 }

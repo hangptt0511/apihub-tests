@@ -1,8 +1,7 @@
 import { test as base, request } from "@playwright/test";
 import { ApiClient } from "../core/api-client";
 import { logger } from "../utils/logger";
-import { CleanupAction } from "../utils/cleanup.util";
-import { Deletable, Register, Revokeable } from "../core/types";
+import { CreatedBookingRef, RegisterCreatedId } from "../core/types";
 import { FlightSearchValidator } from "../validators/flight-search.validator";
 import { FlightService } from "../services/flight.service";
 import { FlightContext } from "../core/flight-context";
@@ -11,21 +10,27 @@ import { AncillaryOfferValidator } from "../validators/ancillary-offer.validator
 import { ConfirmPriceValidator } from "../validators/confirm-price.validator";
 import { BookingCreateValidator } from "../validators/booking-create.validator";
 import { BookingService } from "../services/booking.service";
+import { ManagerBookingService } from "../services/manager-booking.service";
+import { BookingCancelValidator } from "../validators/booking-cancel.validator";
+import { BookingRetrieveValidator } from "../validators/booking-retrieve.validator";
+import { TicketIssueValidator } from "../validators/ticket-issue.validator";
 import { ApiRecorder } from '../core/api-recorder';
 
-const CLEANUP_NOTE = 'Auto cleanup';
 /** Mỗi feature API gom service + validator vào một fixture, giống fixture UI ({ page, validator }) */
 type ApiFeature<S, V> = { service: S; validator: V };
 
 export type ApiFixtures = {
     adminApiClient: ApiClient;
-    registerCreatedId: Register;
+    registerCreatedId: RegisterCreatedId;
     flightApi: ApiFeature<FlightService, FlightSearchValidator>;
     flightContext: FlightContext;
     seatApi: ApiFeature<FlightService, SeatOfferValidator>;
     ancillaryApi: ApiFeature<FlightService, AncillaryOfferValidator>;
     confirmApi: ApiFeature<FlightService, ConfirmPriceValidator>;
     bookingApi: ApiFeature<BookingService, BookingCreateValidator>;
+    cancelApi: ApiFeature<ManagerBookingService, BookingCancelValidator>;
+    retrieveApi: ApiFeature<BookingService, BookingRetrieveValidator>;
+    issueApi: ApiFeature<BookingService, TicketIssueValidator>;
     recorder: ApiRecorder;
 };
 
@@ -38,50 +43,42 @@ export const test = base.extend<ApiFixtures>({
     },
 
     /**
-  * Cho phép test case đăng ký id vừa tạo kèm service tương ứng để tự động dọn dẹp
-  * Dọn tuần tự theo thứ tự ngược với thứ tự đăng ký (con trước, cha sau); lệnh lỗi không chặn
-  * các lệnh còn lại và được log lại để tránh rác dữ liệu âm thầm tồn đọng.
-  */
-    registerCreatedId: async ({ }, use) => {
-        const createdItems: Array<{
-            id: string;
-            action: CleanupAction;
-            run: () => Promise<unknown>;
-        }> = [];
+     * Đăng ký PNR vừa tạo; teardown gọi API huỷ cho từng PNR (cancelApi.service.cancel).
+     * Huỷ tuần tự, PNR tạo sau huỷ trước. Lệnh lỗi (throw hoặc result khác "Succeeded")
+     * chỉ log warn [CLEANUP] kèm PNR + traceId, không chặn PNR còn lại, không làm test fail.
+     * Phụ thuộc cancelApi (và qua đó adminApiClient) nên client chỉ dispose sau khi huỷ xong.
+     * PNR đã huỷ trong test (cancel flow ghi vào flightContext) thì bỏ qua.
+     */
+    registerCreatedId: async ({ cancelApi, flightContext }, use) => {
+        const created = new Map<string, CreatedBookingRef>();
 
-        const register: Register = (
-            id: string | undefined,
-            service: Deletable | Revokeable,
-            action: CleanupAction = 'delete',
-        ) => {
-            if (!id) return;
-            createdItems.push({
-                id,
-                action,
-                run: () =>
-                    action === 'revoke'
-                        ? (service as Revokeable).revoke({ id, note: CLEANUP_NOTE })
-                        : (service as Deletable).delete(id),
-            });
-        };
+        await use(({ pnrNumber, airline }) => {
+            const pnr = pnrNumber?.trim();
+            if (pnr && !created.has(pnr)) created.set(pnr, { pnrNumber: pnr, airline });
+        });
 
-        await use(register);
-
-        if (createdItems.length === 0) return;
-
-        // LIFO: bản ghi sinh sau (con) dọn trước, sinh trước (cha) dọn sau.
-        // Tuần tự vì các bản ghi phụ thuộc nhau; một lệnh lỗi không chặn các lệnh còn lại.
-        const failedItems: Array<{ id: string; action: CleanupAction }> = [];
-        for (const { id, action, run } of [...createdItems].reverse()) {
+        const failed: string[] = [];
+        for (const booking of [...created.values()].reverse()) {
+            if (flightContext.isCancelled(booking.pnrNumber)) continue;
             try {
-                await run();
+                // ApiClient không throw khi 4xx/5xx, nên phải kiểm result
+                const res = await cancelApi.service.cancel(booking);
+                if (res.result !== 'Succeeded') {
+                    failed.push(booking.pnrNumber);
+                    logger.warn('[CLEANUP] Cancel booking failed', {
+                        ...booking,
+                        status: res.status,
+                        traceId: res.traceId,
+                        code: res.error?.code,
+                    });
+                }
             } catch (error) {
-                failedItems.push({ id, action });
-                logger.warn(`Cleanup (${action}) bản ghi thất bại`, { id, action, error: String(error) });
+                failed.push(booking.pnrNumber);
+                logger.warn('[CLEANUP] Cancel booking failed', { ...booking, error: String(error) });
             }
         }
-        if (failedItems.length > 0) {
-            logger.warn('Cleanup thất bại - còn bản ghi chưa dọn được', { failedItems });
+        if (failed.length > 0) {
+            logger.warn('[CLEANUP] Some bookings were not cancelled, cancel them manually', { pnrNumbers: failed });
         }
     },
 
@@ -114,12 +111,33 @@ export const test = base.extend<ApiFixtures>({
         await use({ service, validator: new BookingCreateValidator() });
     },
 
+    cancelApi: async ({ adminApiClient }, use) => {
+        const service = new ManagerBookingService(adminApiClient);
+        await use({ service, validator: new BookingCancelValidator() });
+    },
+
+    retrieveApi: async ({ adminApiClient }, use) => {
+        const service = new BookingService(adminApiClient);
+        await use({ service, validator: new BookingRetrieveValidator() });
+    },
+
+    issueApi: async ({ adminApiClient }, use) => {
+        const service = new BookingService(adminApiClient);
+        await use({ service, validator: new TicketIssueValidator() });
+    },
+
+    /** Ghi lần gọi API của test; teardown in đúng một console.log: pass 1 dòng, fail 1 khối */
     recorder: async ({ }, use, testInfo) => {
-        const recorder = new ApiRecorder(testInfo);
+        const recorder = new ApiRecorder();
         await use(recorder);
-        if (testInfo.status !== testInfo.expectedStatus) {
-            testInfo.annotations.push({ type: 'traceIds', description: recorder.logTraceIds() });
+        let output: string;
+        try {
+            output = recorder.flush(testInfo);
+        } catch (e) {
+            // Dựng log lỗi không được làm teardown fail (test pass thành fail)
+            output = `⚠ ${testInfo.title} | ${testInfo.status} | log build error: ${e instanceof Error ? e.message : String(e)}`;
         }
+        console.log(output);
     },
 });
 

@@ -1,5 +1,6 @@
 import * as MODELS from '../models/flight-search.model';
 import { Cabin, SpecialTravelerTypeCode, TripType } from '../models/enums';
+import type { ExpectedResponse } from '../core/types';
 
 /** Trả về ngày cách hôm nay `daysFromNow` ngày, định dạng YYYY-MM-DD */
 export function futureDate(daysFromNow: number): string {
@@ -132,13 +133,6 @@ export interface NegativeCase {
     pending?: boolean;
 }
 
-export interface ExpectedResponse {
-    status: number;
-    code?: string;
-    message?: string;
-    data?: string[];
-}
-
 /** Xoá một field khỏi request hợp lệ */
 function without<K extends keyof MODELS.FlightSearchRequest>(key: K): unknown {
     const copy: Partial<MODELS.FlightSearchRequest> = { ...validPayload() };
@@ -166,31 +160,31 @@ const withTravelers = (adult: number, child: number, infant: number) =>
     buildFlightSearchRequest({ travelerCount: { adult, child, infant } });
 
 const INVALID_TRIP_TYPE = { status: 400, code: 'FLIGHT_SEARCH_InvalidTripType', message: 'Invalid trip type' };
-const validateError = (data: string[]) => ({ status: 400, code: 'VALIDATE_ERROR', message: 'Validate error', data });
+export const validateError = (data: string[]) => ({ status: 400, code: 'VALIDATE_ERROR', message: 'Validate error', data });
 
 export const FLIGHT_SEARCH_NEGATIVE_CASES: NegativeCase[] = [
     // Thiếu field bắt buộc
-    { name: 'Thiếu tripType', payload: without('tripType'), expectedResponse: validateError(['TRIP_TYPE_NOT_NULL']) },
-    { name: 'Thiếu originDestinations', payload: without('originDestinations'), expectedResponse: validateError(['ORIGIN_DESTINATIONS_NOT_EMPTY']) },
-    { name: 'Thiếu travelerCount', payload: without('travelerCount'), expectedResponse: validateError(['TRAVELER_COUNT_NOT_NULL']) },
-    { name: 'Thiếu airlines', payload: without('airlines'), expectedResponse: validateError(['AIRLINES_NOT_NULL']) },
+    { name: 'Missing tripType', payload: without('tripType'), expectedResponse: validateError(['TRIP_TYPE_NOT_NULL']) },
+    { name: 'Missing originDestinations', payload: without('originDestinations'), expectedResponse: validateError(['ORIGIN_DESTINATIONS_NOT_EMPTY']) },
+    { name: 'Missing travelerCount', payload: without('travelerCount'), expectedResponse: validateError(['TRAVELER_COUNT_NOT_NULL']) },
+    { name: 'Missing airlines', payload: without('airlines'), expectedResponse: validateError(['AIRLINES_NOT_NULL']) },
 
     // ---- Invalid trip type: ràng buộc giữa tripType và originDestinations ----
     // ONE_WAY: bắt buộc đúng 1 originDestinations
-    { name: 'Invalid trip type - ONE_WAY có nhiều hơn 1 originDestinations', payload: withTrip('ONE_WAY', [od('1', 'SGN', 'HAN'), od('2', 'HAN', 'DAD')]), expectedResponse: INVALID_TRIP_TYPE },
+    { name: 'Invalid trip type - ONE_WAY with more than 1 originDestinations', payload: withTrip('ONE_WAY', [od('1', 'SGN', 'HAN'), od('2', 'HAN', 'DAD')]), expectedResponse: INVALID_TRIP_TYPE },
 
     // RETURN: bắt buộc đúng 2 originDestinations, chiều về phải đảo chiều đi
-    { name: 'Invalid trip type - RETURN có 1 originDestinations', payload: withTrip('RETURN', [od('1', 'SGN', 'HAN')]), expectedResponse: INVALID_TRIP_TYPE },
-    { name: 'Invalid trip type - RETURN có nhiều hơn 2 originDestinations', payload: withTrip('RETURN', [od('1', 'SGN', 'HAN'), od('2', 'HAN', 'SGN'), od('3', 'SGN', 'HAN')]), expectedResponse: INVALID_TRIP_TYPE },
-    { name: 'Invalid trip type - RETURN: điểm đi chiều về không khớp điểm đến chiều đi', payload: withTrip('RETURN', [od('1', 'SGN', 'HAN'), od('2', 'DAD', 'SGN')]), expectedResponse: INVALID_TRIP_TYPE },
-    { name: 'Invalid trip type - RETURN: điểm đến chiều về không khớp điểm đi chiều đi', payload: withTrip('RETURN', [od('1', 'SGN', 'HAN'), od('2', 'HAN', 'DAD')]), expectedResponse: INVALID_TRIP_TYPE },
+    { name: 'Invalid trip type - RETURN with 1 originDestinations', payload: withTrip('RETURN', [od('1', 'SGN', 'HAN')]), expectedResponse: INVALID_TRIP_TYPE },
+    { name: 'Invalid trip type - RETURN with more than 2 originDestinations', payload: withTrip('RETURN', [od('1', 'SGN', 'HAN'), od('2', 'HAN', 'SGN'), od('3', 'SGN', 'HAN')]), expectedResponse: INVALID_TRIP_TYPE },
+    { name: 'Invalid trip type - RETURN: return origin differs from outbound destination', payload: withTrip('RETURN', [od('1', 'SGN', 'HAN'), od('2', 'DAD', 'SGN')]), expectedResponse: INVALID_TRIP_TYPE },
+    { name: 'Invalid trip type - RETURN: return destination differs from outbound origin', payload: withTrip('RETURN', [od('1', 'SGN', 'HAN'), od('2', 'HAN', 'DAD')]), expectedResponse: INVALID_TRIP_TYPE },
 
     // MULTI_CITY: tối thiểu 2 originDestinations
-    { name: 'Invalid trip type - MULTI_CITY có 1 originDestinations', payload: withTrip('MULTI_CITY', [od('1', 'SGN', 'HAN')]), expectedResponse: INVALID_TRIP_TYPE },
+    { name: 'Invalid trip type - MULTI_CITY with 1 originDestinations', payload: withTrip('MULTI_CITY', [od('1', 'SGN', 'HAN')]), expectedResponse: INVALID_TRIP_TYPE },
 
     // Mọi tripType: id phải theo thứ tự 1, 2, 3...
-    { name: 'Invalid trip type - RETURN: id originDestinations không theo thứ tự', payload: withTrip('RETURN', [od('2', 'SGN', 'HAN'), od('1', 'HAN', 'SGN')]), expectedResponse: INVALID_TRIP_TYPE },
-    { name: 'Invalid trip type - MULTI_CITY: id originDestinations không theo thứ tự (1, 3, 2)', payload: withTrip('MULTI_CITY', [od('1', 'SGN', 'HAN'), od('3', 'HAN', 'DAD'), od('2', 'DAD', 'PQC')]), expectedResponse: INVALID_TRIP_TYPE },
+    { name: 'Invalid trip type - RETURN: originDestinations ids out of order', payload: withTrip('RETURN', [od('2', 'SGN', 'HAN'), od('1', 'HAN', 'SGN')]), expectedResponse: INVALID_TRIP_TYPE },
+    { name: 'Invalid trip type - MULTI_CITY: originDestinations ids out of order (1, 3, 2)', payload: withTrip('MULTI_CITY', [od('1', 'SGN', 'HAN'), od('3', 'HAN', 'DAD'), od('2', 'DAD', 'PQC')]), expectedResponse: INVALID_TRIP_TYPE },
 
     // ---- Số lượng hành khách (mỗi case chỉ sai đúng 1 điều kiện) ----
     // Adult: 0-9
@@ -208,13 +202,13 @@ export const FLIGHT_SEARCH_NEGATIVE_CASES: NegativeCase[] = [
     { name: 'Invalid traveler count - adult + child = 10', payload: withTravelers(9, 1, 0), expectedResponse: validateError(['FLIGHT_SEARCH_ExceedMaxTravelerCount'])},
 
     // Giá trị không hợp lệ
-    { name: 'tripType sai enum', payload: { ...validPayload(), tripType: 'ROUND' } },
-    { name: 'originDestinations rỗng', payload: buildFlightSearchRequest({ originDestinations: [] }), expectedResponse: validateError(['ORIGIN_DESTINATIONS_NOT_EMPTY']) },
-    { name: 'airlines rỗng', payload: buildFlightSearchRequest({ airlines: [] }) },
+    { name: 'tripType invalid enum', payload: { ...validPayload(), tripType: 'ROUND' } },
+    { name: 'originDestinations empty', payload: buildFlightSearchRequest({ originDestinations: [] }), expectedResponse: validateError(['ORIGIN_DESTINATIONS_NOT_EMPTY']) },
+    { name: 'airlines empty', payload: buildFlightSearchRequest({ airlines: [] }) },
 
     // Ngày và địa điểm
     {
-        name: 'ngày bay sai định dạng',
+        name: 'departure date wrong format',
         payload: buildFlightSearchRequest({
             originDestinations: [
                 { id: '1', originLocationCode: 'SGN', destinationLocationCode: 'HAN', departureDate: '25/12/2026' },
@@ -222,7 +216,7 @@ export const FLIGHT_SEARCH_NEGATIVE_CASES: NegativeCase[] = [
         }),
     },
     {
-        name: 'ngày bay trong quá khứ',
+        name: 'departure date in the past',
         payload: buildFlightSearchRequest({
             originDestinations: [
                 { id: '1', originLocationCode: 'SGN', destinationLocationCode: 'HAN', departureDate: futureDate(-5) },
@@ -230,7 +224,7 @@ export const FLIGHT_SEARCH_NEGATIVE_CASES: NegativeCase[] = [
         }),
     },
     {
-        name: 'mã sân bay không tồn tại',
+        name: 'airport code does not exist',
         payload: buildFlightSearchRequest({
             originDestinations: [
                 { id: '1', originLocationCode: 'XXX', destinationLocationCode: 'HAN', departureDate: futureDate(30) },
@@ -238,7 +232,7 @@ export const FLIGHT_SEARCH_NEGATIVE_CASES: NegativeCase[] = [
         }),
     },
     {
-        name: 'điểm đi trùng điểm đến',
+        name: 'origin equals destination',
         payload: buildFlightSearchRequest({
             originDestinations: [
                 { id: '1', originLocationCode: 'SGN', destinationLocationCode: 'SGN', departureDate: futureDate(30) },
@@ -246,7 +240,7 @@ export const FLIGHT_SEARCH_NEGATIVE_CASES: NegativeCase[] = [
         }),
     },
     {
-        name: 'các chặng không theo thứ tự thời gian',
+        name: 'legs not in chronological order',
         payload: buildFlightSearchRequest({
             tripType: 'MULTI_CITY',
             originDestinations: [
@@ -258,11 +252,11 @@ export const FLIGHT_SEARCH_NEGATIVE_CASES: NegativeCase[] = [
 
     // Bộ lọc
     {
-        name: 'maxFlightOffers vượt 250',
+        name: 'maxFlightOffers over 250',
         payload: buildFlightSearchRequest({ searchCriteria: { maxFlightOffers: 251 } }),
     },
     {
-        name: 'cabin sai enum',
+        name: 'cabin invalid enum',
         payload: buildFlightSearchRequest({
             searchCriteria: { flightFilters: { cabinRestrictions: [{ cabin: 'LUXURY' as Cabin }] } },
         }),

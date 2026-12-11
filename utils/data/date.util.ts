@@ -37,7 +37,7 @@ export class DateUtil {
   private static assertFormat(format: string): string {
     const withoutLiterals = format.replace(/\[[^\]]*\]/g, ''); // bỏ phần chữ trong [...]
     if (/y|(?<!d)dd(?!d)/.test(withoutLiterals)) {
-      throw new Error(`Định dạng ngày "${format}" không đúng với dayjs: dùng YYYY thay yyyy, DD thay dd`);
+      throw new Error(`Date format "${format}" is not valid for dayjs: use YYYY instead of yyyy, DD instead of dd`);
     }
     return format;
   }

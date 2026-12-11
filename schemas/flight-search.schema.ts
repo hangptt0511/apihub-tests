@@ -6,8 +6,8 @@ const LOCAL_DATE_TIME = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
 
 const localDateTime = z
     .string()
-    .regex(LOCAL_DATE_TIME, 'Phải có định dạng YYYY-MM-DD HH:mm:ss')
-    .refine((s) => !Number.isNaN(Date.parse(s.replace(' ', 'T'))), 'Ngày giờ không hợp lệ (ví dụ tháng 13, ngày 32)');
+    .regex(LOCAL_DATE_TIME, 'Must have format YYYY-MM-DD HH:mm:ss')
+    .refine((s) => !Number.isNaN(Date.parse(s.replace(' ', 'T'))), 'Invalid date time (e.g. month 13, day 32)');
 
 /**
  * Field không bắt buộc: chấp nhận cả thiếu field lẫn giá trị null
@@ -47,7 +47,7 @@ const SegmentSchema = z.object({
     numberOfStops: z.number().int().min(0),
     stops: optional(z.array(StopSchema)),
     operating: OperatingInfoSchema,
-    duration: z.string().regex(/^PT(\d+H)?(\d+M)?$/, 'duration phải theo ISO 8601, ví dụ PT2H15M'),
+    duration: z.string().regex(/^PT(\d+H)?(\d+M)?$/, 'duration must be ISO 8601, e.g. PT2H15M'),
     segmentStatus: optional(z.string()),
 });
 
@@ -55,7 +55,7 @@ const ItinerarySchema = z.object({
     id: z.string(),
     segments: z.array(SegmentSchema).min(1),
     numberOfStops: z.number().int().min(0),
-    duration: z.string().regex(/^PT(\d+H)?(\d+M)?$/, 'duration phải theo ISO 8601, ví dụ PT2H15M'),
+    duration: z.string().regex(/^PT(\d+H)?(\d+M)?$/, 'duration must be ISO 8601, e.g. PT2H15M'),
 });
 
 const TaxSchema = z.object({
@@ -84,9 +84,9 @@ const PriceSchema = z.object({
 
 const BaggageInfoSchema = z.object({
     baggageCode: optional(z.string()),
-    quantity: z.number().int().min(0),
+    quantity: optional(z.number().int()),
     weight: optional(z.number()),
-    weightUnit: z.string().min(1),
+    weightUnit: optional(z.string()),
     details: optional(z.string()),
     freeText: optional(z.string()),
 });

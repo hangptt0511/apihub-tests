@@ -14,7 +14,7 @@ export default defineConfig({
   reporter: [['html', { open: 'never' }], ['list']],
   use: {
     baseURL: process.env.BASE_URL,
-    trace: 'on-first-retry',
+    trace: 'off', // trace của API ghi cả header Authorization và payload, không lưu
     screenshot: 'only-on-failure',
   },
   projects: [

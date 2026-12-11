@@ -104,4 +104,5 @@ export interface AncillarySelection {
     category: string;      // BAGGAGE, MEAL...
     itineraryId: string;   // bắt buộc vì AncillaryOfferRequest của confirm price cần
     segmentId?: string;
+    travelerType?: TravelerType;
 }

@@ -69,7 +69,7 @@ export const FormatterRegistry: Record<FormatterType, (val: unknown) => string> 
     currency: (val) => {
         if (val === undefined || val === null) return '0 VNĐ';
         const num = Number(val);
-        if (Number.isNaN(num)) throw new Error(`Formatter "currency": "${String(val)}" không phải số`);
+        if (Number.isNaN(num)) throw new Error(`Formatter "currency": "${String(val)}" is not a number`);
         return `${num.toLocaleString('vi-VN')} VNĐ`;
     },
 
@@ -79,7 +79,7 @@ export const FormatterRegistry: Record<FormatterType, (val: unknown) => string> 
     date: (val) => {
         if (val === undefined || val === null || val === '') return '-';
         const date = parseDate(val);
-        if (!date) throw new Error(`Formatter "date": "${String(val)}" không phải ngày hợp lệ`);
+        if (!date) throw new Error(`Formatter "date": "${String(val)}" is not a valid date`);
         return `${pad2(date.getDate())}/${pad2(date.getMonth() + 1)}/${date.getFullYear()}`;
     },
 
@@ -92,7 +92,7 @@ export const FormatterRegistry: Record<FormatterType, (val: unknown) => string> 
         if (val === undefined || val === null) return '0.00';
         const num = Number(val);
         if (Number.isNaN(num)) {
-            throw new Error(`Formatter "decimal": "${String(val)}" không phải số hợp lệ`);
+            throw new Error(`Formatter "decimal": "${String(val)}" is not a valid number`);
         }
         return num.toLocaleString('en-US', {
             minimumFractionDigits: 2,
@@ -103,7 +103,7 @@ export const FormatterRegistry: Record<FormatterType, (val: unknown) => string> 
         if (val === undefined || val === null) return '0';
         const num = Number(val);
         if (Number.isNaN(num)) {
-            throw new Error(`Formatter "integer": "${String(val)}" không phải số hợp lệ`);
+            throw new Error(`Formatter "integer": "${String(val)}" is not a valid number`);
         }
         return num.toLocaleString('en-US', { maximumFractionDigits: 0 });
     },

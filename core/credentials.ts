@@ -9,7 +9,7 @@ export function getCredentials(role: UserRole): LoginRequest {
     const clientSecret = process.env[`${prefix}_CLIENT_SECRET`];
 
     if (!username || !password || !clientId || !clientSecret) {
-        throw new Error(`[Credentials] Thiếu một trong các biến môi trường cho role "${role}"`);
+        throw new Error(`[Credentials] Missing one of the environment variables for role "${role}"`);
     }
     return { username, password, clientId, clientSecret };
 }

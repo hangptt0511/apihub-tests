@@ -1,11 +1,11 @@
-// utils/booking-flow.utils.ts
 import { expect } from '@playwright/test';
 import type * as CP_MODELS from '../models/confirm-price.model';
-import type { TravelerInfo } from '../models/flight-order.model';
-import type { ApiResponse } from '../core/types';
+import type { SuccessBooking, TravelerInfo } from '../models/flight-order.model';
+import { toArray } from './flight.utils';
+import type { ApiResponse, CreatedBookingRef } from '../core/types';
 import type { SeatSelection } from '../models/seat-offer.model';
 import type { AncillarySelection } from '../models/ancillary-offer.model';
-import { TEST_CONTACT, resolveTemplate, Leg } from '../data/booking.data';
+import { TEST_CONTACT, hasTemplateVar, missingVarMessage, resolveTemplate, Leg } from '../data/booking.data';
 import type {
     AncillaryOfferData,
     BookingScenario,
@@ -67,6 +67,39 @@ export const maxVarIndex = (data: unknown, prefix: string): number => {
     return Math.max(0, ...indexes);
 };
 
+/**
+ * Dịch vụ scenario cần ở chặng `leg` mà response Ancillary không có (theo category + loại hành khách).
+ * Mỗi nhóm (món, loại hành khách) thiếu một message, ví dụ "No meal found for child at departure leg",
+ * "Only 1 meal found for adult at departure leg, need 2".
+ * Xác định chặng qua placeholder {{ancillarySessionKey<leg>N}} chứ không qua tripIndex,
+ * vì hãng gộp multi city (9G) đã dồn tripIndex của mọi add-on về 1.
+ */
+export function missingAncillaries(data: AncillaryOfferData[] | undefined, vars: TemplateVars, leg: Leg): string[] {
+    const ofLeg = new RegExp(`^\\{\\{ancillarySessionKey${leg}\\d+\\}\\}$`);
+    /** mealIdD2_CHILD → prefix mealIdD, số 2, hậu tố _CHILD */
+    const idVar = /^\{\{((?:baggageId|mealId)(?:D|R|F\d))(\d+)(_(?:ADULT|CHILD|INFANT))?\}\}$/;
+
+    // Số món cần lớn nhất của từng nhóm prefix + hậu tố
+    const need = new Map<string, { prefix: string; suffix: string; need: number }>();
+    for (const a of data ?? []) {
+        if (!ofLeg.test(a.ancillarySessionKey)) continue;
+        const m = idVar.exec(a.id);
+        if (!m) continue;
+        const [, prefix, n, suffix = ''] = m;
+        const group = need.get(prefix + suffix) ?? { prefix, suffix, need: 0 };
+        group.need = Math.max(group.need, Number(n));
+        need.set(prefix + suffix, group);
+    }
+
+    const messages: string[] = [];
+    for (const { prefix, suffix, need: count } of need.values()) {
+        let found = 0;
+        while (found < count && hasTemplateVar(vars, `${prefix}${found + 1}${suffix}`)) found++;
+        if (found < count) messages.push(missingVarMessage(`${prefix}1${suffix}`, { found, need: count }));
+    }
+    return messages;
+}
+
 /** Biến của Seat Offer theo chặng: seatSessionKeyD1, rowNumberD1, columnIdD1, segmentIdD1, itineraryIdD1 (R cho chặng về) */
 export function seatVars(seatSessionKey: string, seats: SeatSelection[], leg: Leg): TemplateVars {
     const vars: TemplateVars = { [`seatSessionKey${leg}1`]: seatSessionKey };
@@ -79,15 +112,26 @@ export function seatVars(seatSessionKey: string, seats: SeatSelection[], leg: Le
     return vars;
 }
 
-/** Biến của Ancillary Offer: baggageIdS1.., mealIdS1.. (đánh số theo thứ tự trong từng category) */
+/**
+ * Lưu tất cả offer đã chọn:
+ * - travelerType có giá trị: baggageId{leg}1_CHILD, mealId{leg}2_ADULT...
+ * - travelerType null (dùng chung): baggageId{leg}1, mealId{leg}1...
+ *   resolveTemplate (getTemplateVar) tự dùng biến này khi thiếu biến có hậu tố loại.
+ * Số thứ tự tính riêng cho từng (category, loại).
+ */
 export function ancillaryVars(items: AncillarySelection[], leg: Leg): TemplateVars {
     const vars: TemplateVars = {};
-    const put = (category: string, prefix: string) =>
-        items
-            .filter((a) => a.category === category)
-            .forEach((a, i) => {
-                vars[`${prefix}${i + 1}`] = a.id;
-            });
+    const counters = new Map<string, number>();
+
+    const put = (category: string, prefix: string) => {
+        for (const item of items.filter((a) => a.category === category)) {
+            const type = item.travelerType ? String(item.travelerType) : '';
+            const key = `${prefix}:${type}`;
+            const n = (counters.get(key) ?? 0) + 1;
+            counters.set(key, n);
+            vars[`${prefix}${n}${type ? `_${type}` : ''}`] = item.id;
+        }
+    };
 
     put('BAGGAGE', `baggageId${leg}`);
     put('MEAL', `mealId${leg}`);
@@ -123,15 +167,21 @@ export function attachAddOns(
     request: CP_MODELS.ConfirmPriceRequest,
     scenario: BookingScenario,
     vars: TemplateVars,
+    /**
+     * Chặng có trong request, theo thứ tự (booking flow retry chỉ đặt lại chặng lỗi).
+     * Bỏ trống = mọi chặng của scenario. Add-on của chặng khác bị bỏ qua.
+     */
+    tripIndexes?: number[],
 ): void {
     const requests = request.flightOfferRequests;
 
     /** flightOfferRequest của chặng. Nếu offer gộp cả hai chặng (chỉ có 1 flightOfferRequest) thì gắn hết vào đó */
     const targetOf = (tripIndex: number): FlightOfferRequest => {
-        const target = requests.length === 1 ? requests[0] : requests[tripIndex - 1];
+        const position = tripIndexes ? tripIndexes.indexOf(tripIndex) : tripIndex - 1;
+        const target = requests.length === 1 ? requests[0] : requests[position];
         if (!target) {
             throw new Error(
-                `Add-on thuộc chặng ${tripIndex} nhưng ConfirmPrice chỉ có ${requests.length} flightOfferRequest`,
+                `Add-on belongs to trip ${tripIndex} but ConfirmPrice has only ${requests.length} flightOfferRequest`,
             );
         }
         return target;
@@ -141,6 +191,7 @@ export function attachAddOns(
     const groupByTrip = <T extends { tripIndex?: number }>(items: T[] = []) => {
         const groups = new Map<FlightOfferRequest, Omit<T, 'tripIndex'>[]>();
         for (const { tripIndex = 1, ...addOn } of items) {
+            if (tripIndexes && !tripIndexes.includes(tripIndex)) continue;
             const target = targetOf(tripIndex);
             groups.set(target, [...(groups.get(target) ?? []), addOn]);
         }
@@ -153,6 +204,25 @@ export function attachAddOns(
     for (const [fo, ancillaries] of groupByTrip(scenario.ancillaryOfferRequests)) {
         fo.ancillaryOfferRequests = resolveAncillaryRequests(ancillaries, vars);
     }
+}
+
+// =====================================================================
+// CLEANUP
+// =====================================================================
+
+/**
+ * Booking đã tạo (có PNR) trong response Create booking, kèm hãng để gọi huỷ khi cleanup.
+ * Hãng lấy từ booking.airline, thiếu thì lấy selectedValidatingAirlineCode của flightInfo đầu tiên.
+ * Đọc thẳng response (chưa qua validator) để đăng ký cleanup trước mọi assert.
+ */
+export function createdBookingsOf(res: ApiResponse<SuccessBooking>): CreatedBookingRef[] {
+    if (res.result !== 'Succeeded') return [];
+    return (res.data?.bookings ?? [])
+        .filter((b) => !!b.pnrNumber?.trim())
+        .map((b) => ({
+            pnrNumber: b.pnrNumber!.trim(),
+            airline: b.airline?.trim() || toArray(b.flightInfo)[0]?.selectedValidatingAirlineCode || '',
+        }));
 }
 
 // =====================================================================
@@ -170,6 +240,6 @@ export function stopsAtExpectedError(
 ): boolean {
     if (expectedStatus === 200 || Number(res.status) !== expectedStatus) return false;
 
-    expect.soft(res.result, `[${step}] result phải là "Failed"`).toBe('Failed');
+    expect.soft(res.result, `[${step}] result must be "Failed"`).toBe('Failed');
     return true;
 }

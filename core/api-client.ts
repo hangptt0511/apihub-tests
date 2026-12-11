@@ -105,16 +105,15 @@ export class ApiClient {
                 request: request.data,
                 response: (err as Error).message,
             });
-            logger.error(apiError.summary(), { nguyenNhan: err });
+            // Không log ở đây: recorder ghi lỗi network vào khối log của test (hàng ERR)
             throw apiError;
         }
 
         const duration = Date.now() - start;
         const status = response.status();
 
-        // Log lại request: mức "warn" nếu API trả lỗi (status >= 400), còn lại "debug" để tránh rác log khi chạy CI
-        const logLevel = status >= 400 ? 'warn' : 'debug';
-        logger[logLevel](`${method} ${request.url}`, { status, thoiGianMs: duration });
+        // Log request chỉ ở LOG_LEVEL=debug; lỗi HTTP hiện trong khối log của test (specs/test-logging.md)
+        logger.debug(`${method} ${request.url}`, { status, thoiGianMs: duration });
 
         return this.parseResponse<TResponse>(response, duration);
     }
