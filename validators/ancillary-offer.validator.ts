@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { ApiResponse } from '../core/types';
-import type { AncillaryOfferResponse } from '../models/ancillary-offer.model';
-import { AncillaryOfferResponseSchema } from '../schemas/ancillary-offer.schema';
+import type { AncillaryOffer, AncillaryOfferResponse } from '../models/ancillary-offer.model';
+import { AncillaryOfferResponseSchema, AncillaryOfferSchema } from '../schemas/ancillary-offer.schema';
 import { BaseValidator } from './base.validator';
 import { FlightContext } from '../core/flight-context';
 import { AncillarySelection } from '../models/ancillary-offer.model';
@@ -26,7 +26,22 @@ export class AncillaryOfferValidator extends BaseValidator<AncillaryOfferRespons
         }
     }
 
-    /** Gộp envelope + schema + nghiệp vụ, dùng cho test happy path */
+    /**
+     * Response 200 có ancillarySessionKey nhưng ancillaryOffers rỗng, không assert: thiếu dữ liệu của chuyến,
+     * flow đổi chuyến (specs/flows/booking.md mục 6, dòng 3.2a). Thiếu ancillarySessionKey không tính ở đây: vẫn fail ở assertUsable.
+     */
+    hasEmptyAncillaries(response: ApiResponse<AncillaryOfferResponse>): boolean {
+        const data = response.data;
+        return (
+            Number(response.status) === 200 &&
+            response.result === 'Succeeded' &&
+            data != null &&
+            !!data.ancillarySessionKey?.trim() &&
+            (data.ancillaryOffers ?? []).length === 0
+        );
+    }
+
+    /** Gộp envelope + schema khung (sessionKey, danh sách) + nghiệp vụ. Schema từng dịch vụ: validateSelectedSchema */
     validateAll(response: ApiResponse<AncillaryOfferResponse>): AncillaryOfferResponse {
         this.validateEnvelopeSuccess(response);
         const data = this.validateSchemaNotEmpty(response);
@@ -102,6 +117,14 @@ export class AncillaryOfferValidator extends BaseValidator<AncillaryOfferRespons
      */
     skipIfMissingAncillaries(missing: string[]): void {
         test.skip(missing.length > 0, `Not supported by provider: ${missing.join('; ')}`);
+    }
+
+    /** Schema của riêng các dịch vụ scenario mua, ném lỗi liệt kê mọi field sai; dịch vụ không mua thì không kiểm */
+    validateSelectedSchema(leg: string, offers: AncillaryOffer[]): void {
+        this.validateItemsSchema(
+            AncillaryOfferSchema,
+            offers.map((o) => ({ label: `${leg} ancillary ${o.category} id ${o.id}`, data: o })),
+        );
     }
 
     selectAndStore(

@@ -1,4 +1,5 @@
 import type { PriceSnapshot } from './price.model';
+import type { AddOnSnapshot } from './add-on.model';
 import type {
   Contact,
   FareDetailsBySegment,
@@ -319,8 +320,8 @@ export interface Booking {
   /** Mã đặt chỗ / PNR (Ví dụ: "BRGX99") */
   pnrNumber?: string;
 
-  /** Mã đặt chỗ phía hãng hàng không (airline PNR numbers) */
-  airlinePnrNumbers?: string;
+  /** Mã đặt chỗ phía hãng hàng không. Tùy provider trả string hoặc mảng string */
+  airlinePnrNumbers?: string[] | string;
 
   /**
    * Trạng thái booking:
@@ -407,6 +408,12 @@ export interface CreatedBooking {
     totalPrice: number;     // bookings[i].flightInfo.totalPrice
     /** Giá của booking (specs/price-match.md), để đối chiếu với Retrieve */
     price: PriceSnapshot;
+    /** Khoá chuyến của từng itinerary (itineraryFlightKey), để đối chiếu với Retrieve */
+    flightKeys: string[];
+    /** Ghế và dịch vụ của booking, để đối chiếu với Retrieve (specs/flows/booking.md 6.6a) */
+    addOns: AddOnSnapshot;
+    /** issueTicket của request Create booking đã tạo booking này: true thì Retrieve kiểm đã xuất vé (specs/flows/booking.md 6.7) */
+    issueTicket: boolean;
     status?: string;
     airline?: string;
 }

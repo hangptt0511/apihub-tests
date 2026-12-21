@@ -39,6 +39,12 @@ export interface CallRecord {
     retried?: boolean;
     /** Message lỗi (chưa cắt) của bước (con) mà lần gọi này là lần gọi cuối: in dưới hàng (mục 5.4 b) */
     failures?: string[];
+    /** Dữ liệu chính gửi lên: in dưới hàng, nhãn `in` (mục 5.8) */
+    input?: string[];
+    /** Giá trị lấy ra cho bước sau: in dưới hàng, nhãn `out` (mục 5.8) */
+    output?: string[];
+    /** Kiểm tra lệch nhưng không đánh fail: in dưới hàng như dòng lỗi, cả khi test pass (mục 5.9) */
+    warnings?: string[];
 }
 
 /** Vị trí của một bước / bước con: tên, số bước, số bước con, nhãn */
@@ -49,6 +55,17 @@ export interface StepPosition {
     label?: string;
     /** Lượt chạy của flow (recorder.setAttempt), từ 1. Lượt > 1 in hậu tố `[attempt n]` */
     attempt?: number;
+    /** Bước chỉ kiểm tra, vốn không gọi API (ví dụ kiểm log): in `CHECK ONLY` thay cho `SKIP` / `NOT CALLED` */
+    checkOnly?: boolean;
+    /** Kết quả tìm được của bước checkOnly (recorder.setCheckResult): in http và id thay cho `-` và `CHECK ONLY` */
+    checkResult?: CheckResult;
+}
+
+/** Lần gọi mà bước checkOnly kiểm tra, ví dụ webhook đọc từ log: HTTP status và id để tra cứu */
+export interface CheckResult {
+    http?: number;
+    /** '' hoặc thiếu thì in EMPTY */
+    id?: string;
 }
 
 /** Bước (con) fail trước khi kịp gọi API: hàng NOT CALLED trước lần gọi thứ callsBefore + 1, lỗi in dưới hàng */
@@ -126,14 +143,14 @@ const ANSI_PATTERN = /\u001b\[[0-9;]*[A-Za-z]/g;
 export const truncate = (text: string, max = MAX_TEXT_LENGTH): string =>
     text.length > max ? `${text.slice(0, max)}…` : text;
 
-/** Dòng đầu (không rỗng) của message lỗi: bỏ mã màu ANSI, bỏ tiền tố "Error: ", cắt 200 ký tự */
+/** Dòng đầu (không rỗng) của message lỗi: bỏ mã màu ANSI, bỏ tiền tố "Error: "; không cắt độ dài (specs/test-logging.md mục 5.4 b) */
 export const firstLine = (message: string | undefined): string => {
     const line = (message ?? '')
         .replace(ANSI_PATTERN, '')
         .split(/\r?\n/)
         .map((l) => l.trim())
         .find((l) => l.length > 0) ?? '';
-    return truncate(line.replace(/^Error:\s*/, ''));
+    return line.replace(/^Error:\s*/, '');
 };
 
 /** Tên bước trong bảng suy ra từ tiêu đề test.step: '4. Confirm price' → 'confirm price' */
@@ -223,6 +240,12 @@ const errorDetailLines = (call: CallRecord): string[] => {
     return lines;
 };
 
+/** Dòng `in` / `out` dưới hàng (mục 5.8): chỉ dòng đầu mỗi nhóm có nhãn */
+const noteLines = (call: CallRecord): string[] =>
+    ([['in', call.input], ['out', call.output]] as const).flatMap(([label, lines]) =>
+        (lines ?? []).map((l, i) => detail(i === 0 ? label : '', truncate(l), SUB_INDENT)),
+    );
+
 /** Lần gọi có lỗi response: sai status, không nhận được response, hoặc có error.code */
 const hasResponseError = (call: CallRecord): boolean =>
     call.http === 'ERR' || call.http !== call.expectedHttp || !!call.errorCode;
@@ -276,17 +299,27 @@ const comparePosition = (a: StepPosition, b: StepPosition): number => {
 
 /**
  * Bảng lần gọi, xen hàng `SKIP` (bước không gọi API) và `NOT CALLED` (bước fail trước khi gọi API)
- * vào đúng vị trí (trước lần gọi thứ callsBefore + 1). Dưới mỗi hàng là dòng lỗi của hàng đó (mục 5.2, 5.4).
+ * vào đúng vị trí (trước lần gọi thứ callsBefore + 1). Dưới mỗi hàng là dòng in / out (mục 5.8)
+ * rồi dòng lỗi của hàng đó (mục 5.2, 5.4).
  * Trả về số dòng lỗi đã in để formatTestLog biết có cần dòng error dự phòng không.
  */
 const tableLines = (calls: CallRecord[], outcome: TestOutcome): { lines: string[]; detailCount: number } => {
-    type Row = { no: string; name: string; http: string; traceId: string; details: string[] };
+    type Row = { no: string; name: string; http: string; traceId: string; notes: string[]; details: string[] };
     type Extra = StepPosition & { callsBefore: number; failures?: string[] };
     const extras: Extra[] = [...(outcome.skippedSteps ?? []), ...(outcome.notCalledSteps ?? [])];
-    const extraRow = (s: Extra): Row =>
-        s.failures
-            ? { no: noOf(s, s.callsBefore + 1), name: nameOf(s), http: '-', traceId: 'NOT CALLED', details: failureLines(s.failures, false) }
-            : { no: noOf(s, s.callsBefore + 1), name: nameOf(s), http: '-', traceId: 'SKIP', details: [] };
+    const extraText = (s: Extra): string => {
+        if (s.checkResult) return s.checkResult.id || 'EMPTY';
+        if (s.checkOnly) return 'CHECK ONLY';
+        return s.failures ? 'NOT CALLED' : 'SKIP';
+    };
+    const extraRow = (s: Extra): Row => ({
+        no: noOf(s, s.callsBefore + 1),
+        name: nameOf(s),
+        http: String(s.checkResult?.http ?? '-'),
+        traceId: extraText(s),
+        notes: [],
+        details: s.failures ? failureLines(s.failures, false) : [],
+    });
     const extrasBefore = (callsBefore: number): Row[] =>
         extras.filter((s) => s.callsBefore === callsBefore).sort(comparePosition).map(extraRow);
 
@@ -298,6 +331,7 @@ const tableLines = (calls: CallRecord[], outcome: TestOutcome): { lines: string[
                 name: nameOf(c),
                 http: String(c.http),
                 traceId: `${c.http === 'ERR' || !c.traceId ? 'EMPTY' : c.traceId}${c.retried ? '  RETRIED' : ''}`,
+                notes: [...noteLines(c), ...failureLines(c.warnings ?? [], false)],
                 details: callDetailLines(c, outcome),
             },
         ]),
@@ -309,6 +343,7 @@ const tableLines = (calls: CallRecord[], outcome: TestOutcome): { lines: string[
     return {
         lines: rows.flatMap((r) => [
             `${INDENT}${r.no.padEnd(noWidth)} ${r.name.padEnd(stepWidth)}${r.http.padEnd(3)}  ${r.traceId}`,
+            ...r.notes,
             ...r.details,
         ]),
         detailCount: rows.reduce((n, r) => n + r.details.length, 0),
@@ -320,7 +355,7 @@ const tableLines = (calls: CallRecord[], outcome: TestOutcome): { lines: string[
 /* ------------------------------------------------------------------ */
 
 /**
- * Dựng log của một test: pass 1 dòng, fail 1 khối (mục 5).
+ * Dựng log của một test: pass 1 dòng (thêm hàng của bước có cảnh báo, mục 5.9), fail 1 khối (mục 5).
  * Không có adapter: id = outcome.id, name và passSummary rỗng (Q12).
  */
 export function formatTestLog(calls: CallRecord[], outcome: TestOutcome, adapterOutput?: AdapterOutput): string {
@@ -331,7 +366,10 @@ export function formatTestLog(calls: CallRecord[], outcome: TestOutcome, adapter
         return headerLine('⊘', id, name, ['SKIPPED', outcome.skipReason].filter(Boolean).join(' '));
     }
     if (outcome.passed) {
-        return headerLine('✔', id, name, adapterOutput?.passSummary ?? '');
+        // Bước có cảnh báo in hàng lần gọi như khối fail; các bước khác không in
+        const warned = calls.filter((c) => c.warnings?.length);
+        const rows = warned.length > 0 ? tableLines(warned, { id, passed: true }).lines : [];
+        return [headerLine('✔', id, name, adapterOutput?.passSummary ?? ''), ...rows].join('\n');
     }
 
     // Quy tắc 5.3: dòng FAILED chỉ cho biết bước fail đầu tiên; chi tiết lỗi in dưới từng hàng

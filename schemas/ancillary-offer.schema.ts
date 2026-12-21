@@ -9,7 +9,8 @@ const PurchaseConditionSchema = z.object({
     maximumPerPassengerCount: optional(z.number().int()),
 });
 
-const AncillaryOfferSchema = z.object({
+/** Một dịch vụ: chỉ kiểm trên dịch vụ đã chọn (AncillaryOfferValidator.validateSelectedSchema) */
+export const AncillaryOfferSchema = z.object({
     id: optional(z.string()),
     itineraryId: optional(z.string()),
     segmentId: optional(z.string()),
@@ -30,5 +31,6 @@ const AncillaryOfferSchema = z.object({
 
 export const AncillaryOfferResponseSchema = z.object({
     ancillarySessionKey: optional(z.string()),
-    ancillaryOffers: optional(z.array(AncillaryOfferSchema)),
+    // Không kiểm từng dịch vụ: dịch vụ đã chọn kiểm bằng AncillaryOfferSchema
+    ancillaryOffers: optional(z.array(z.unknown())),
 });

@@ -1,4 +1,4 @@
-import { TravelerType, TripType, SpecialTravelerTypeCode, Cabin, SeatClass, CalculationType, AncillaryInclusion } from "./enums";
+import { TravelerType, TripType, SpecialTravelerTypeCode, Cabin, SeatClass, CalculationType, AncillaryInclusion, OfferFeature } from "./enums";
 
 /**
  * Cặp điểm đi - điểm đến.
@@ -226,7 +226,7 @@ export interface FareOption {
      * true: không được giữ chỗ mà chưa thanh toán,
      * khi đặt vé phải gửi "issueTicket": true trong payload booking
      */
-    isPayNowRequired?: boolean;
+    payNowRequired?: boolean;
 }
 
 /** Một flight offer trong danh sách kết quả tìm kiếm */
@@ -252,6 +252,13 @@ export interface FlightSearchResponse {
 export interface SelectionCriteria {
     airline?: string | null;   // selectedValidatingAirlineCode, null = không lọc
     provider?: string | null;  // offer.provider, null = không lọc
+    isNdc?: boolean | null;    // offer.isNdc, null = không lọc
+    /** Dịch vụ thêm offer phải hỗ trợ (in trong message không có offer). Rỗng = không lọc */
+    features?: readonly OfferFeature[];
+    /** Hãng (selectedValidatingAirlineCode) + isNdc của offer có hỗ trợ đủ `features` không. Bỏ trống = không lọc */
+    supportsFeatures?: (airline: string, isNdc: boolean) => boolean;
+    /** Bỏ offer của các hãng này (selectedValidatingAirlineCode). Bỏ trống = không loại */
+    excludeAirlines?: ReadonlySet<string>;
 }
 
 export interface TripSelection {

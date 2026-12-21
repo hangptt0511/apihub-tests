@@ -1,5 +1,5 @@
 // utils/booking-retry.util.ts
-// Hàm thuần cho retry đổi dữ liệu của booking flow (specs/booking-retry.md): tra bảng lỗi, tìm chặng lỗi.
+// Hàm thuần cho retry đổi dữ liệu của booking flow (specs/flows/booking.md mục 10): tra bảng lỗi, tìm chặng lỗi.
 import type { ApiResponse } from '../core/types';
 import type * as FO_MODELS from '../models/flight-order.model';
 import { RETRY_ACTIONS, WRAPPER_ERROR_CODES, type RetryAction } from '../models/enums';

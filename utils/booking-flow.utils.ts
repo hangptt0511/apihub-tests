@@ -1,10 +1,12 @@
 import { expect } from '@playwright/test';
 import type * as CP_MODELS from '../models/confirm-price.model';
 import type { SuccessBooking, TravelerInfo } from '../models/flight-order.model';
-import { toArray } from './flight.utils';
+import { IDENTITY_DOCUMENT_PROVIDERS, MEMBERSHIP_INFO_PROVIDERS } from '../models/enums';
+import { futureDate } from '../data/flight-search.data';
+import { same, toArray } from './flight.utils';
 import type { ApiResponse, CreatedBookingRef } from '../core/types';
 import type { SeatSelection } from '../models/seat-offer.model';
-import type { AncillarySelection } from '../models/ancillary-offer.model';
+import type { AncillaryOffer, AncillaryOfferResponse, AncillarySelection } from '../models/ancillary-offer.model';
 import { TEST_CONTACT, hasTemplateVar, missingVarMessage, resolveTemplate, Leg } from '../data/booking.data';
 import type {
     AncillaryOfferData,
@@ -14,8 +16,16 @@ import type {
     TravelerData,
 } from '../data/booking.data';
 
-/** Giấy tờ mặc định cho mọi hành khách. Đổi documentType theo giá trị API chấp nhận */
-const DEFAULT_DOCUMENT = { documentType: 'PASSPORT', issuanceCountry: 'VN' };
+/** Giấy tờ mặc định cho provider bắt buộc documents (IDENTITY_DOCUMENT_PROVIDERS). Đổi documentType theo giá trị API chấp nhận */
+const DEFAULT_DOCUMENT = { documentType: 'PASSPORT', issuanceCountry: 'VN' } as const;
+
+/** Một passport giả cho hành khách: số giả, mỗi khách một số, hết hạn sau 5 năm (specs/flows/booking.md mục 3) */
+export const identityDocumentOf = (t: TravelerData): CP_MODELS.IdentityDocument => ({
+    documentType: DEFAULT_DOCUMENT.documentType,
+    expiryDate: futureDate(365 * 5),
+    issuanceCountry: DEFAULT_DOCUMENT.issuanceCountry,
+    documentNumber: `B${1000000 + Number(t.id)}`,
+});
 
 // =====================================================================
 // HÀNH KHÁCH + LIÊN HỆ
@@ -33,19 +43,27 @@ export function toTraveler(t: TravelerData): TravelerInfo {
         travelerType: t.travelerType,
         gender: t.gender,
         name: { ...t.name },
-        documents: [
-            // {
-            //     documentType: DEFAULT_DOCUMENT.documentType,
-            //     expiryDate: futureDate(365 * 5),
-            //     issuanceCountry: DEFAULT_DOCUMENT.issuanceCountry,
-            //     number: `B${1000000 + Number(t.id)}`,   // mỗi hành khách một số khác nhau
-            // },
-        ],
+        documents: [],
         ...(t.associatedAdultId ? { associatedAdultId: t.associatedAdultId } : {}),
         ...(t.contactEmail ? { contactEmail: t.contactEmail } : {}),
         ...(t.contactPhone ? { contactPhone: t.contactPhone } : {}),
     };
 }
+
+/**
+ * Hành khách cho Confirm price (Create booking dùng lại): có chuyến thuộc MEMBERSHIP_INFO_PROVIDERS thì thêm membershipInfos rỗng;
+ * có chuyến thuộc IDENTITY_DOCUMENT_PROVIDERS thì mọi hành khách gửi 1 giấy tờ (identityDocumentOf)
+ */
+export const travelersForTrips = (travelers: TravelerData[], trips: { provider?: string | null }[]): TravelerInfo[] => {
+    const hasProvider = (list: readonly string[]) => trips.some((t) => list.includes(t.provider ?? ''));
+    const needsMembership = hasProvider(MEMBERSHIP_INFO_PROVIDERS);
+    const needsDocuments = hasProvider(IDENTITY_DOCUMENT_PROVIDERS);
+    return travelers.map((t) => ({
+        ...toTraveler(t),
+        ...(needsDocuments && { documents: [identityDocumentOf(t)] }),
+        ...(needsMembership && { membershipInfos: [] }),
+    }));
+};
 
 /** Người liên hệ lấy theo người lớn đầu tiên */
 export function buildContact(adult: TravelerData): CP_MODELS.Contact {
@@ -98,6 +116,26 @@ export function missingAncillaries(data: AncillaryOfferData[] | undefined, vars:
         if (found < count) messages.push(missingVarMessage(`${prefix}1${suffix}`, { found, need: count }));
     }
     return messages;
+}
+
+/**
+ * Dịch vụ scenario mua ở lần gọi Ancillary thứ `call` của chặng: request đã thay placeholder + offer tương ứng trong response.
+ * Ghép theo id, trùng id thì ưu tiên offer cùng itinerary (offer gộp nhiều chặng). Không thấy thì offer = undefined.
+ */
+export function purchasedAncillaries(
+    scenario: BookingScenario,
+    leg: Leg,
+    call: number,
+    vars: TemplateVars,
+    data: AncillaryOfferResponse,
+): { request: AncillaryOfferData; offer?: AncillaryOffer }[] {
+    return (scenario.ancillaryOfferRequests ?? [])
+        .filter((a) => a.ancillarySessionKey === `{{ancillarySessionKey${leg}${call}}}`)
+        .map((a) => {
+            const request = resolveTemplate(a, vars);
+            const matches = (data.ancillaryOffers ?? []).filter((o) => same(o?.id, request.id));
+            return { request, offer: matches.find((o) => same(o.itineraryId, request.itineraryId)) ?? matches[0] };
+        });
 }
 
 /** Biến của Seat Offer theo chặng: seatSessionKeyD1, rowNumberD1, columnIdD1, segmentIdD1, itineraryIdD1 (R cho chặng về) */

@@ -11,8 +11,8 @@ import type { FlightContext } from '../core/flight-context';
 import type * as FO_MODELS from '../models/flight-order.model';
 import type * as BR_MODELS from '../models/booking-retrieve.model';
 import type * as TI_MODELS from '../models/ticket-issue.model';
-import { TravelerType, type SeatStatusCode, type SeatType } from '../models/enums';
-import type { PriceSnapshot } from '../models/price.model';
+import { PENALTY_TAX_CODE, TravelerType, type SeatStatusCode, type SeatType } from '../models/enums';
+import type { FareSnapshot, PriceSnapshot } from '../models/price.model';
 import { snapshotOfFareOption } from './price.util';
 
 // =====================================================================
@@ -34,6 +34,30 @@ export const toArray = <T>(v: T | T[] | undefined | null): T[] =>
 /** Làm tròn 2 chữ số để so sánh tiền, tránh lỗi số thực */
 export const round2 = (n: number): number => Math.round(n * 100) / 100;
 
+/** So sánh id/số/chữ không phụ thuộc kiểu (4 và "4"), không phân biệt hoa thường, bỏ khoảng trắng */
+export const same = (a: unknown, b: unknown): boolean =>
+    a != null && b != null && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+
+/**
+ * Lấy một phần tử response khớp request và đánh dấu đã dùng.
+ * Ưu tiên đúng itineraryId; nếu không có thì lấy itineraryId nhỏ nhất ≥ itineraryId của request,
+ * vì response ConfirmPrice đánh số itinerary liên tục qua các chặng (chặng về "1" thành "2").
+ */
+export const takeMatch = <T extends { itineraryId?: unknown }>(
+    candidates: T[],
+    used: Set<T>,
+    requestItineraryId: unknown,
+): T | undefined => {
+    const free = candidates.filter((c) => !used.has(c));
+    const picked =
+        free.find((c) => same(c.itineraryId, requestItineraryId)) ??
+        free
+            .filter((c) => Number(c.itineraryId) >= Number(requestItineraryId))
+            .sort((a, b) => Number(a.itineraryId) - Number(b.itineraryId))[0];
+    if (picked) used.add(picked);
+    return picked;
+};
+
 /**
  * Tag booking trong message (specs/test-logging.md mục 5.7): `Booking (ABC123)`.
  * Thiếu PNR (chỉ ở Create booking) thì dùng thứ tự trong bookings[], từ 1: `Booking (#1)`.
@@ -41,20 +65,19 @@ export const round2 = (n: number): number => Math.round(n * 100) / 100;
 export const bookingTag = (pnrNumber: string | null | undefined, index?: number): string =>
     `Booking (${pnrNumber?.trim() || `#${index ?? '-'}`})`;
 
-/**
- * Message so một giá của bước này với giá của bước trước (mục 5.7):
- * `<tag>: create 4236781 != confirm 4247681 (diff -10900)`. diff = thực tế − kỳ vọng, luôn có dấu.
- */
-export const priceMismatchMessage = (
-    tag: string,
-    step: string,
-    actual: number,
-    source: string,
-    expected: number,
-): string => {
+/** `(diff -10900)`: thực tế − kỳ vọng, luôn có dấu */
+const diffText = (actual: number, expected: number): string => {
     const diff = round2(actual - expected);
-    return `${tag}: ${step} ${round2(actual)} != ${source} ${round2(expected)} (diff ${diff >= 0 ? '+' : ''}${diff})`;
+    return `(diff ${diff >= 0 ? '+' : ''}${diff})`;
 };
+
+/**
+ * Message so một giá với giá kỳ vọng (specs/test-logging.md mục 5.7). `tag` gồm cả tên trường, không ghi tên bước này
+ * (hàng log đã có bước); `source` là nguồn kỳ vọng (bước trước hoặc công thức):
+ * `<tag> flightInfo.totalPrice: (4236781) != confirm (4247681) (diff -10900)`. diff = thực tế − kỳ vọng, luôn có dấu.
+ */
+export const priceMismatchMessage = (tag: string, actual: number, source: string, expected: number): string =>
+    `${tag}: (${round2(actual)}) != ${source} (${round2(expected)}) ${diffText(actual, expected)}`;
 
 /** Tổng price.total của một danh sách (fare, seat, ancillary) */
 export const sumPrices = (items: { price?: Price }[]): number =>
@@ -67,6 +90,13 @@ export const taxesOf = (price?: Price): number => {
     return round2(taxes ?? 0);
 };
 
+/** Phí đổi vé trong price.taxes (code PENALTY_TAX_CODE), không có thì là 0 */
+export const penaltyOf = (price?: Price): number => {
+    const taxes = price?.taxes;
+    if (!Array.isArray(taxes)) return 0;
+    return round2(taxes.filter((t) => t?.code === PENALTY_TAX_CODE).reduce((s, t) => s + (t.amount ?? 0), 0));
+};
+
 /** Giá fare suy từ thành phần: base + taxes + serviceFee - commission - discount (thiếu thành phần tính là 0) */
 export const fareTotalOf = (price?: Price): number =>
     round2(
@@ -77,10 +107,108 @@ export const fareTotalOf = (price?: Price): number =>
             (price?.discount ?? 0),
     );
 
-/** Mô tả thành phần giá fare cho message lỗi */
-export const fareComponentsOf = (price?: Price): string =>
-    `base ${price?.base ?? '-'}, taxes ${taxesOf(price)}, serviceFee ${price?.serviceFee ?? '-'}, ` +
-    `commission ${price?.commission ?? '-'}, discount ${price?.discount ?? '-'}`;
+/**
+ * Message khi giá fare không bằng tổng thành phần (fareTotalOf), kèm giá trị từng thành phần; '-' = response không có:
+ * `<tag>: price.total (-1) != base (0) + taxes (0) + serviceFee (1) - commission (0) - discount (0) = (1) (diff -2)`
+ */
+export const fareTotalMismatchMessage = (tag: string, price?: Price, detailed = true): string =>
+    detailed
+        ? `${tag}: price.total (${price?.total ?? '-'}) != base (${price?.base ?? '-'}) + taxes (${taxesOf(price)}) ` +
+          `+ serviceFee (${price?.serviceFee ?? '-'}) - commission (${price?.commission ?? '-'}) - discount (${price?.discount ?? '-'}) = (${fareTotalOf(price)}) ` +
+          diffText(price?.total ?? 0, fareTotalOf(price))
+        : // Dạng ngắn (bước khác Create booking / Retrieve, specs/price-match.md mục 3.2a)
+          `${tag}: price.total (${price?.total ?? '-'}) != base + taxes + serviceFee - commission - discount (${fareTotalOf(price)}) ` +
+          diffText(price?.total ?? 0, fareTotalOf(price));
+
+/**
+ * Message khi flightInfo.totalPrice không bằng fares + ghế + dịch vụ:
+ * `<tag>: flightInfo.totalPrice (0) != fares (-1) + seats (0) + ancillaries (0) = (-1) (diff +1)`
+ */
+export const totalPriceMismatchMessage = (
+    tag: string,
+    actual: number,
+    parts: { fares: number; seats: number; ancillaries: number },
+    detailed = true,
+): string => {
+    const expected = round2(parts.fares + parts.seats + parts.ancillaries);
+    if (!detailed) {
+        return `${tag}: flightInfo.totalPrice (${round2(actual)}) != fares + seats + ancillaries (${expected}) ${diffText(actual, expected)}`;
+    }
+    return (
+        `${tag}: flightInfo.totalPrice (${round2(actual)}) != ` +
+        `fares (${parts.fares}) + seats (${parts.seats}) + ancillaries (${parts.ancillaries}) = (${expected}) ${diffText(actual, expected)}`
+    );
+};
+
+/** Phần giá in trong message so totalPrice giữa hai bước */
+export interface TotalPriceParts {
+    totalPrice: number;
+    fares: number;
+    seats: number;
+    ancillaries: number;
+}
+
+const partsText = (p: TotalPriceParts): string =>
+    `(${round2(p.totalPrice)}) = fares (${round2(p.fares)}) + seats (${round2(p.seats)}) + ancillaries (${round2(p.ancillaries)})`;
+
+/** `(total) = base (…) + taxes (…) + serviceFee (…) - commission (…) - discount (…)`; không có thành phần thì chỉ `(total)` */
+const farePartsText = (f: FareSnapshot): string => {
+    const p = f.parts;
+    if (!p) return `(${round2(f.total)})`;
+    return (
+        `(${round2(f.total)}) = base (${p.base}) + taxes (${p.taxes}) + serviceFee (${p.serviceFee}) ` +
+        `- commission (${p.commission}) - discount (${p.discount})`
+    );
+};
+
+/**
+ * Message so price.total một fare với bước trước, in thành phần cả hai bên (specs/price-match.md mục 3.2 dòng 3):
+ * `<tag> fares.travelerId (1): fares.total (1) = base (0) + taxes (0) + serviceFee (1) - commission (0) - discount (0) != confirm (3099025) = base (…) + … (diff -3099024)`
+ */
+export const fareStepMismatchMessage = (
+    tag: string,
+    actual: FareSnapshot,
+    source: string,
+    expected: FareSnapshot,
+    detailed = true,
+): string => {
+    const text = (f: FareSnapshot): string => (detailed ? farePartsText(f) : `(${round2(f.total)})`);
+    return `${tag}: fares.total ${text(actual)} != ${source} ${text(expected)} ${diffText(actual.total, expected.total)}`;
+};
+
+/**
+ * Message so flightInfo.totalPrice với bước trước, in thành phần cả hai bên (specs/price-match.md mục 3.2 dòng 4a):
+ * `<tag> flightInfo.totalPrice: (6895001) = fares (6256001) + seats (0) + ancillaries (639000) != confirm (6895002) = fares (…) + seats (…) + ancillaries (…) (diff -1)`
+ */
+export const totalPriceStepMismatchMessage = (
+    tag: string,
+    actual: TotalPriceParts,
+    source: string,
+    expected: TotalPriceParts,
+    detailed = true,
+): string => {
+    const text = (p: TotalPriceParts): string => (detailed ? partsText(p) : `(${round2(p.totalPrice)})`);
+    return `${tag} flightInfo.totalPrice: ${text(actual)} != ${source} ${text(expected)} ${diffText(actual.totalPrice, expected.totalPrice)}`;
+};
+
+/**
+ * Message so giá vé với Search (specs/price-match.md mục 3.2 dòng 4b):
+ * `<tag> flightInfo.totalPrice (6895001) - seats (0) - ancillaries (639000) = (6256001) != search fareOption.totalPrice (6256000) (diff +1)`
+ */
+export const fareFromTotalMismatchMessage = (
+    tag: string,
+    actual: TotalPriceParts,
+    source: string,
+    expectedFareTotal: number,
+    detailed = true,
+): string => {
+    const tail = `!= ${source} fareOption.totalPrice (${round2(expectedFareTotal)}) ${diffText(actual.fares, expectedFareTotal)}`;
+    if (!detailed) return `${tag} flightInfo.totalPrice - seats - ancillaries: (${round2(actual.fares)}) ${tail}`;
+    return (
+        `${tag} flightInfo.totalPrice (${round2(actual.totalPrice)}) - seats (${round2(actual.seats)}) - ancillaries (${round2(actual.ancillaries)}) ` +
+        `= (${round2(actual.fares)}) ${tail}`
+    );
+};
 
 // =====================================================================
 // FLIGHT SEARCH
@@ -98,9 +226,9 @@ export function isItineraryMatch(itinerary: Itinerary, dest: OriginDestination):
     const last = segments[segments.length - 1];
 
     return (
-        first.departure.iataCode === dest.originLocationCode &&
-        last.arrival.iataCode === dest.destinationLocationCode &&
-        first.departure.at.startsWith(dest.departureDate) // "2026-10-21 07:10:00" bắt đầu bằng "2026-10-21"
+        first.departure?.iataCode === dest.originLocationCode &&
+        last.arrival?.iataCode === dest.destinationLocationCode &&
+        !!first.departure?.at?.startsWith(dest.departureDate) // "2026-10-21 07:10:00" bắt đầu bằng "2026-10-21"
     );
 }
 
@@ -116,7 +244,11 @@ export function findOffersForTrip(
         (offer) =>
             offer.itineraries?.some((it) => isItineraryMatch(it, dest)) &&
             (!airline || offer.selectedValidatingAirlineCode === airline) &&
-            (!provider || offer.provider === provider),
+            (!provider || offer.provider === provider) &&
+            (criteria.isNdc == null || offer.isNdc === criteria.isNdc) &&
+            !criteria.excludeAirlines?.has(offer.selectedValidatingAirlineCode ?? '') &&
+            // Provider hỗ trợ ghế / dịch vụ tuỳ hãng (1G): chỉ giữ offer của hãng + NDC hỗ trợ đủ feature scenario cần
+            (!criteria.supportsFeatures || criteria.supportsFeatures(offer.selectedValidatingAirlineCode ?? '', offer.isNdc === true)),
     );
 }
 
@@ -162,37 +294,59 @@ export function itineraryFlightKey(itinerary: {
         .join('+');
 }
 
+/** Khoá chuyến của mọi itinerary trong flightInfo (object hoặc mảng) của Confirm price / Create booking / Retrieve */
+export const flightKeysOf = (infos: { itineraries?: unknown[] } | { itineraries?: unknown[] }[] | null | undefined): string[] =>
+    toArray(infos)
+        .flatMap((i) => i.itineraries ?? [])
+        .map((it) => itineraryFlightKey(it as Parameters<typeof itineraryFlightKey>[0]));
+
+/** Khoá chuyến của từng segment: như flightKeysOf nhưng tách chuyến nối, không phụ thuộc cách API gộp segment vào itinerary */
+export const segmentKeysOf = (infos: Parameters<typeof flightKeysOf>[0]): string[] =>
+    flightKeysOf(infos).flatMap((key) => key.split('+'));
+
+/** Điều kiện chọn fareOption, ví dụ theo hạng đặt chỗ */
+export type FareFilter = (fareOption: FS_MODELS.FareOption, airline: string) => boolean;
+
 /**
  * Tối đa `max` offer ứng viên cho từng chặng, theo thứ tự trong response, bỏ chuyến có khoá trong `exclude`.
  * Phần tử i ứng với originDestinations[i]; `tripIndexes[i]` là tripIndex gốc của chặng đó
  * (search lại riêng chặng lỗi thì request chỉ có chặng đó, nhưng tripIndex vẫn theo scenario). Mặc định i + 1.
+ * Mỗi offer lấy fareOption đầu tiên; có `acceptFare` thì lấy fareOption đầu tiên thoả điều kiện, không có thì bỏ offer.
  */
 export function selectOfferCandidates(
     offers: FlightOffer[],
-    request: FS_MODELS.FlightSearchRequest,
+    request: Pick<FS_MODELS.FlightSearchRequest, 'originDestinations'>,
     options: {
         criteriaPerTrip?: SelectionCriteria[];
         tripIndexes?: number[];
         exclude?: ReadonlySet<string>;
+        acceptFare?: FareFilter;
         max: number;
     },
 ): TripCandidate[][] {
-    const { criteriaPerTrip = [], tripIndexes, exclude, max } = options;
+    const { criteriaPerTrip = [], tripIndexes, exclude, acceptFare, max } = options;
+    const fareOptionOf = (offer: FlightOffer): FS_MODELS.FareOption | undefined =>
+        acceptFare
+            ? offer.fareOptions?.find((fo) => acceptFare(fo, offer.selectedValidatingAirlineCode ?? ''))
+            : offer.fareOptions?.[0];
     return request.originDestinations.map((dest, index) =>
         findOffersForTrip(offers, dest, criteriaPerTrip[index] ?? {})
             .filter((offer) => !exclude?.has(offerFlightKey(offer, dest)))
+            .map((offer) => ({ offer, fareOption: fareOptionOf(offer) }))
+            .filter(({ fareOption }) => !acceptFare || fareOption !== undefined)
             .slice(0, max)
-            .map((offer) => ({
+            .map(({ offer, fareOption }) => ({
                 tripIndex: tripIndexes?.[index] ?? index + 1,
                 flightOfferId: offer.flightOfferId,
                 sessionKey: offer.sessionKey,
-                fareOptionId: offer.fareOptions?.[0]?.fareOptionId ?? '',
+                fareOptionId: fareOption?.fareOptionId ?? '',
                 airline: offer.selectedValidatingAirlineCode ?? '',
                 provider: offer.provider,
                 flightKey: offerFlightKey(offer, dest),
                 itineraryId: offer.itineraries?.find((it) => isItineraryMatch(it, dest))?.id,
-                fareOption: offer.fareOptions?.[0],
-                price: snapshotOfFareOption(offer.fareOptions?.[0] ?? {}),
+                fareOption,
+                offer,
+                price: snapshotOfFareOption(fareOption ?? {}),
             })),
     );
 }
@@ -200,17 +354,36 @@ export function selectOfferCandidates(
 /**
  * Ứng viên của một chặng: TripSelection kèm khoá chuyến để loại trừ khi thất bại,
  * id itinerary của chặng trong offer (offer gộp nhiều chặng dùng để tách ghế / dịch vụ theo chặng),
- * fareOption đã chọn (kiểm công thức giá) và giá của nó (so với Confirm price, specs/price-match.md)
+ * fareOption đã chọn (kiểm công thức giá) và giá của nó (so với Confirm price, specs/price-match.md),
+ * offer gốc trong response Search (so thông tin ngoài giá với Confirm price)
  */
 export type TripCandidate = TripSelection & {
     flightKey: string;
     itineraryId?: string;
     fareOption?: FS_MODELS.FareOption;
+    offer: FlightOffer;
     price: PriceSnapshot;
 };
 
 /** Khoá offer, giống cách ConfirmPrice gộp flightOfferRequest */
 export const offerKeyOf = (trip: TripSelection): string => `${trip.sessionKey}|${trip.flightOfferId}|${trip.fareOptionId}`;
+
+/** Nhóm các chuyến đã chọn theo offer, giữ thứ tự (giống cách buildConfirmPriceRequest gộp flightOfferRequest) */
+export const groupTripsByOffer = (trips: TripCandidate[]): TripCandidate[][] => {
+    const groups = new Map<string, TripCandidate[]>();
+    for (const trip of trips) {
+        const key = offerKeyOf(trip);
+        groups.set(key, [...(groups.get(key) ?? []), trip]);
+    }
+    return [...groups.values()];
+};
+
+/** Chỉ số chặng của một offer: "1", offer gộp "1+2" */
+export const tripIndexesOf = (offer: TripCandidate[] | undefined): string => offer?.map((t) => t.tripIndex).join('+') ?? '-';
+
+/** Chuyến phải có ở bước sau của một offer, mỗi chặng một chuyến */
+export const expectedFlightsOf = (offer: TripCandidate[]): { label: string; key: string }[] =>
+    offer.map((t) => ({ label: `trip ${t.tripIndex}`, key: t.flightKey }));
 
 /** Dựng FlightOfferIdentification dùng chung cho seat và ancillary */
 function toOfferIdentification(trip: TripSelection) {
@@ -237,13 +410,13 @@ export type SelectableSeat = SeatOffer & {
 };
 
 export function isAvailableSeat(seat: SeatOffer): boolean {
-    return String(seat.statusCode) === AVAILABLE_SEAT_STATUS;
+    return String(seat?.statusCode) === AVAILABLE_SEAT_STATUS;
 }
 
 export function isSelectableSeat(seat: SeatOffer): seat is SelectableSeat {
     return (
         isAvailableSeat(seat) &&
-        seat.rowNumber !== undefined &&
+        seat.rowNumber != null &&
         !!seat.columnId &&
         !!seat.segmentId &&
         !!seat.itineraryId
@@ -370,7 +543,8 @@ export type SelectableAncillary = AncillaryOffer & {
 };
 
 export function isSelectableAncillary(offer: AncillaryOffer): offer is SelectableAncillary {
-    return !!offer.id?.trim() && !!offer.itineraryId?.trim() && !!offer.category;
+    // Danh sách chưa qua schema: id sai kiểu không được làm crash lúc lọc
+    return !!String(offer.id ?? '').trim() && !!String(offer.itineraryId ?? '').trim() && !!offer.category;
 }
 
 export function pickAncillaries(offers: SelectableAncillary[], count: number): AncillarySelection[] {
@@ -390,7 +564,7 @@ export function collectByCategory(
     filter: AncillaryFilter = {},
 ): SelectableAncillary[] {
     return (data.ancillaryOffers ?? [])
-        .filter((o) => String(o.category) === category)
+        .filter((o) => String(o?.category) === category)
         .filter((o) => !filter.travelerType || String(o.travelerType) === filter.travelerType)
         .filter((o) => !filter.itineraryId || o.itineraryId === filter.itineraryId)
         .filter((o) => !filter.segmentId || o.segmentId === filter.segmentId)
@@ -401,9 +575,8 @@ export function pickIds(offers: SelectableAncillary[], count: number): string[] 
     return offers.slice(0, count).map((o) => o.id);
 }
 
-export function buildAncillaryOfferRequest(trip: TripSelection, airline?: string): AncillaryOfferRequest {
+export function buildAncillaryOfferRequest(trip: TripSelection): AncillaryOfferRequest {
     return {
-        airline: airline ?? trip.airline,
         flightOfferIdentification: toOfferIdentification(trip),
     };
 }
@@ -526,6 +699,7 @@ export function buildConfirmPriceRequest(
 /** FlightTicket trong model là object tự do, định nghĩa phần cần dùng để có kiểu */
 export interface TicketView {
     ticketNumber?: string;
+    serviceType?: string;
     travelerId?: string;
     price?: { total?: number };
 }

@@ -21,9 +21,6 @@ export interface AncillaryOfferRequest {
    * Loại trừ lẫn nhau với `pnrNumber` (bắt buộc khi không có `pnrNumber`).
    */
   flightOfferIdentification?: FlightOfferIdentification;
-
-  /** Mã hãng hàng không (Bắt buộc) */
-  airline: string;
 }
 
 // ==========================================

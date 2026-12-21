@@ -5,6 +5,7 @@ import { ApiResponse } from './types';
 import {
     AdapterOutput,
     CallRecord,
+    CheckResult,
     ExpectedError,
     NotCalledStep,
     TestLogAdapter,
@@ -17,6 +18,9 @@ import {
     stepNoOf,
 } from '../utils/test-log.util';
 
+/** Dòng `in` / `out` của log; là hàm để lỗi lúc dựng chuỗi không làm hỏng test */
+export type LogLines = () => string[];
+
 /** Tuỳ chọn của recorder.call */
 export interface CallOptions {
     /** Tên bước; mặc định là bước đang chạy của recorder.step. Khác bước đang chạy thì throw */
@@ -25,6 +29,8 @@ export interface CallOptions {
     expectedHttp?: number;
     /** Kỳ vọng lỗi (Spec B): in dòng expect / actual khi fail */
     expected?: ExpectedError;
+    /** Dữ liệu chính gửi lên, in dòng `in` dưới hàng khi test fail. Không đưa payload, token, session key, tên khách */
+    input?: LogLines;
 }
 
 /** Path của URL (bỏ origin và query) để log không lộ host hay tham số */
@@ -33,6 +39,15 @@ const pathOf = (url: string): string => {
         return new URL(url, 'http://localhost').pathname;
     } catch {
         return url.split('?')[0];
+    }
+};
+
+/** Dữ liệu chỉ để in log: thiếu field thì ghi lỗi vào dòng log, không throw */
+const safeLines = (build: LogLines): string[] => {
+    try {
+        return build();
+    } catch (e) {
+        return [`log error: ${firstLine(messageOfThrown(e))}`];
     }
 };
 
@@ -73,6 +88,8 @@ export class ApiRecorder {
     /** Bước fail đầu tiên (throw hoặc làm tăng testInfo.errors) */
     private failedStep?: StepState;
     private adapter?: TestLogAdapter;
+    /** Ghi chú in cuối dòng pass */
+    private readonly passNotes: string[] = [];
     private expected?: ExpectedError;
     /** Hàng (order) của lần gọi khai báo `expected` */
     private expectedOrder?: number;
@@ -111,10 +128,61 @@ export class ApiRecorder {
     }
 
     /**
+     * Khai báo kỳ vọng lỗi cho lần gọi vừa ghi, khi chỉ biết sau khi có response (lỗi kỳ vọng có thể đến ở bước này
+     * hoặc bước sau). Cùng tác dụng với `recorder.call(fn, { expected })`.
+     */
+    markLastCallExpected(expected: ExpectedError): void {
+        const last = this.calls[this.calls.length - 1];
+        if (!last) return;
+        last.expectedHttp = expected.status;
+        this.expected = expected;
+        this.expectedOrder = last.order;
+    }
+
+    /**
+     * Ghi giá trị lấy ra từ lần gọi vừa xong để dùng cho bước sau: in dòng `out` dưới hàng khi test fail.
+     * Gọi trước các assert để kiểm tra fail vẫn còn dữ liệu. Gọi nhiều lần thì nối thêm dòng.
+     */
+    addOutput(output: LogLines): void {
+        const last = this.calls[this.calls.length - 1];
+        if (last) last.output = [...(last.output ?? []), ...safeLines(output)];
+    }
+
+    /**
+     * Ghi cảnh báo của lần gọi vừa xong: kiểm tra lệch nhưng không đánh fail (validator trả về danh sách message).
+     * Log in hàng của lần gọi này kèm message như khối fail, cả khi test pass.
+     */
+    addWarnings(warnings: string[]): void {
+        const last = this.calls[this.calls.length - 1];
+        if (last && warnings.length > 0) last.warnings = [...(last.warnings ?? []), ...warnings];
+    }
+
+    /**
+     * Ghi chú in cuối dòng pass, dùng khi kết quả pass có nhiều nhánh cần phân biệt (ví dụ void flow:
+     * void được, hay bị từ chối đúng kỳ vọng). Test fail không in.
+     */
+    addPassNote(note: string): void {
+        this.passNotes.push(note);
+    }
+
+    /**
+     * Ghi kết quả của bước checkOnly đang chạy: log in http và id (ví dụ eventId của webhook) thay cho `CHECK ONLY`.
+     * Gọi trước các assert để kiểm tra fail vẫn còn id tra cứu.
+     */
+    setCheckResult(result: CheckResult): void {
+        // Bước con fail thì hàng log lấy từ bước con, không fail thì lấy từ bước cha
+        for (const state of [this.current, this.currentSub]) {
+            if (state?.checkOnly) state.checkResult = result;
+        }
+    }
+
+    /**
      * Chạy một bước của flow, bọc test.step.
      * `title` là tên bước đánh số ('4. Confirm price'); tên bước trong log suy ra bằng stepNameOf.
+     * `checkOnly`: bước chỉ kiểm tra, không gọi API; log in `CHECK ONLY` thay cho `SKIP` / `NOT CALLED`,
+     * hoặc http + id nếu bước gọi setCheckResult.
      */
-    async step<T>(title: string, fn: () => Promise<T>): Promise<T> {
+    async step<T>(title: string, fn: () => Promise<T>, { checkOnly }: { checkOnly?: boolean } = {}): Promise<T> {
         const state: StepState = {
             step: stepNameOf(title),
             stepNo: stepNoOf(title),
@@ -122,6 +190,7 @@ export class ApiRecorder {
             subCount: 0,
             callsBefore: this.calls.length,
             attempt: this.attempt,
+            checkOnly,
         };
         this.current = state;
         this.steps.push(state);
@@ -156,9 +225,12 @@ export class ApiRecorder {
             subCount: 0,
             callsBefore: this.calls.length,
             attempt: parent.attempt,
+            checkOnly: parent.checkOnly,
         };
         const no = state.stepNo !== undefined ? `${state.stepNo}.${state.subNo} ` : '';
         this.currentSub = state;
+        // Bước checkOnly một phần: hàng log lấy từ bước cha khi không fail, vẫn phải có nhãn
+        if (parent.checkOnly && !numbered) parent.label = label;
         try {
             return await this.track(state, () =>
                 numbered ? test.step(`${no}${state.displayName} ${label}${attemptSuffix(state.attempt)}`, fn) : fn(),
@@ -186,6 +258,7 @@ export class ApiRecorder {
             http: 'ERR',
             traceId: '',
             expectedHttp: opts.expectedHttp ?? opts.expected?.status ?? 200,
+            input: opts.input && safeLines(opts.input),
         };
 
         try {
@@ -265,6 +338,9 @@ export class ApiRecorder {
                 failLines: [`adapter error: ${firstLine(e instanceof Error ? e.message : String(e))}`],
             };
         }
+        if (passed && adapterOutput && this.passNotes.length > 0) {
+            adapterOutput = { ...adapterOutput, passSummary: [adapterOutput.passSummary, ...this.passNotes].filter(Boolean).join(' ') };
+        }
         const calls = this.calls.map((c) => (c.failures ? { ...c, failures: this.shortenFailures(c.failures, c) } : c));
         return formatTestLog(calls, outcome, adapterOutput);
     }
@@ -337,6 +413,8 @@ export class ApiRecorder {
             subNo: state.subNo,
             label: state.label,
             attempt: state.attempt,
+            checkOnly: state.checkOnly,
+            checkResult: state.checkResult,
             callsBefore: state.callsBefore,
             failures: [...failures],
         });

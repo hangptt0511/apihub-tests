@@ -9,7 +9,7 @@ const BOOKING_TYPES: { type: BookingType; title: string }[] = [
     { type: 'MC', title: 'MULTI CITY' },
 ];
 
-/** Timeout mỗi test (ms): gồm search, seat, ancillary, confirm price, create booking và retrieve, đủ cho MAX_ATTEMPTS lượt retry (specs/booking-retry.md) */
+/** Timeout mỗi test (ms): gồm search, seat, ancillary, confirm price, create booking và retrieve, đủ cho MAX_ATTEMPTS lượt retry (specs/flows/booking.md mục 10) */
 const TEST_TIMEOUT_MS: Record<BookingType, number> = {
     OW: 300_000,
     RT: 400_000,

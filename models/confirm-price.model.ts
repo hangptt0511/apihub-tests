@@ -1,5 +1,6 @@
-import { Gender, NameTitle, TravelerType, TripType, AncillaryCategory, SplitBookingReason, SeatClass } from "./enums";
+import { Gender, NameTitle, TravelerType, TripType, AncillaryCategory, SplitBookingReason, SeatClass, DocumentType } from "./enums";
 import type { PriceSnapshot } from "./price.model";
+import type { AddOnSnapshot } from "./add-on.model";
 
 /** Họ tên chi tiết (dùng cho cả hành khách và người liên hệ) */
 export interface Name {
@@ -10,11 +11,10 @@ export interface Name {
 
 /** Giấy tờ tùy thân của hành khách */
 export interface IdentityDocument {
-  // documentType: DocumentType; // Loại giấy tờ, bắt buộc
-  // expiryDate: string;         // Ngày hết hạn, định dạng YYYY-MM-DD (tài liệu ghi YYYY-MM-YY, nhiều khả năng gõ nhầm)
-  // issuanceCountry: string;    // Nước cấp, bắt buộc. Ví dụ: "VN"
-  // number: string;             // Số giấy tờ, bắt buộc. Ví dụ: "12345678"
-  documentType: string;
+  documentType: DocumentType; // Loại giấy tờ, bắt buộc
+  expiryDate: string;         // Ngày hết hạn, định dạng YYYY-MM-DD (tài liệu ghi YYYY-MM-YY, nhiều khả năng gõ nhầm)
+  issuanceCountry: string;    // Nước cấp, bắt buộc. Ví dụ: "VN"
+  documentNumber: string;     // Số giấy tờ, bắt buộc. Ví dụ: "079096322701" (tài liệu ghi `number`, API nhận `documentNumber`)
 }
 
 /** Số điện thoại người liên hệ */
@@ -39,6 +39,7 @@ export interface Traveler {
   documents: IdentityDocument[]; // Danh sách giấy tờ (hộ chiếu, CCCD...), bắt buộc
   contactEmail?: string;         // Email liên hệ của hành khách
   contactPhone?: string;         // SĐT liên hệ của hành khách
+  membershipInfos?: unknown[];   // Thẻ hội viên của hành khách. Chỉ gửi (mảng rỗng) với MEMBERSHIP_INFO_PROVIDERS (1G, FLYONE), ở Confirm price và Create booking
 }
 
 /** Yêu cầu mua dịch vụ phụ trợ (hành lý, suất ăn...) */
@@ -93,8 +94,8 @@ export interface Price {
   currency?: string;
   total?: number;
   base?: number;
-  /** Thuế: model ghi number, response từng trả mảng { amount } */
-  taxes?: number | { amount?: number }[];
+  /** Thuế: model ghi number, response trả mảng { code, amount }. Booking đã đổi vé có phí đổi ở code PENALTY_TAX_CODE */
+  taxes?: number | { code?: string | null; amount?: number }[];
   /** Phí dịch vụ của Enviet (fare: total = base + taxes + serviceFee - commission - discount) */
   serviceFee?: number;
   /** Hoa hồng của Enviet (trừ vào total của fare) */
@@ -114,11 +115,15 @@ export interface Itinerary {
 
 /** Chi tiết giá vé theo từng chặng bay (Segment) */
 export interface FareDetailsBySegment {
+  itineraryId?: string;
   segmentId?: string;
   cabin?: string;
+  /** Mã fare basis, ví dụ "T1DLX" */
   fareBasis?: string;
-  brandedFare?: string;
-  class?: string;
+  /** Mã hạng đặt chỗ, ví dụ "T" */
+  fareClassCode?: string;
+  /** Tên nhóm vé, ví dụ "Deluxe" */
+  fareClass?: string;
   [key: string]: unknown;
 }
 
@@ -149,7 +154,7 @@ export interface QuotationResponse {
 /** Thông tin chuyến bay trong QuotationResponse */
 export interface FlightInfo {
   /** Loại hành trình: ONE_WAY, RETURN, MULTI_CITY */
-  triptype?: TripType;
+  tripType?: TripType;
 
   /** Danh sách các chặng hành trình bay */
   itineraries?: Itinerary[];
@@ -260,5 +265,7 @@ export interface ConfirmedQuotation {
   totalPrice: number;       // flightInfo.totalPrice
   /** Giá của quotation (specs/price-match.md), để đối chiếu với Search và Create booking */
   price: PriceSnapshot;
+  /** Ghế và dịch vụ của quotation, để đối chiếu với Create booking (specs/flows/booking.md 5.7a) */
+  addOns: AddOnSnapshot;
   currency?: string;
 }

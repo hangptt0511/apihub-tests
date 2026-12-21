@@ -2,21 +2,22 @@ import { expect } from '@playwright/test';
 import { ApiResponse } from '../core/types';
 import * as MODELS from '../models/booking-retrieve.model';
 import { BookingRetrieveResponseSchema } from '../schemas/booking-retrieve.schema';
-import type { CreatedBooking, FlightTicket } from '../models/flight-order.model';
-import { bookingTag, fareComponentsOf, fareTotalOf, round2, sumPrices, toArray } from '../utils/flight.utils';
+import type { CreatedBooking } from '../models/flight-order.model';
+import type { PricingExchangeIssueBookingResponse } from '../models/exchange-issue-booking.model';
+import { bookingTag, flightKeysOf, segmentKeysOf, toArray } from '../utils/flight.utils';
+import { expectOldTicketsExchanged } from './exchanged-ticket.validator';
+import { expectFlightInfoPricesConsistent, expectPenaltiesMatch, expectTicketPricesConsistent } from './flight-info-price.validator';
+import { expectFlightsMatch } from './flight-match.validator';
 import { expectPricesMatch } from './price-match.validator';
 import { snapshotOfFlightInfos } from '../utils/price.util';
+import { snapshotOfAddOns } from '../utils/add-on.util';
+import { expectAddOnsMatch } from './add-on-match.validator';
+import { flightTicketNumbersOf } from '../utils/refund.util';
 import { BaseValidator } from './base.validator';
-import { BOOKING_STATUSES, CANCELLED_STATUS, RETRIEVE_TICKET_CHECK_AIRLINES, TICKET_ISSUED_STATUSES } from '../models/enums';
+import { expectTicketPricesUnchanged, expectTicketsUnchanged, expectTicketTravelersUnchanged } from './refund-ticket.validator';
+import { BOOKING_STATUSES, CANCELLED_STATUS, FULLY_REFUNDED_AIRLINE, FULLY_REFUNDED_SYSTEM_STATUS, FULLY_VOIDED_STATUS, FULLY_VOIDED_SYSTEM_STATUS, REFUNDED_BOOKING_STATUS, REFUNDED_STATUS_BY_AIRLINE, REFUNDED_TICKET_TYPE, RETRIEVE_TICKET_CHECK_AIRLINES, TICKET_ISSUED_STATUSES, VOIDED_TICKET_TYPE } from '../models/enums';
 import type { IssuedBooking } from '../models/ticket-issue.model';
 import { same } from './confirm-price.validator';
-
-/** serviceType của vé dịch vụ; vé chuyến bay là các giá trị còn lại */
-const TICKET_SERVICE_TYPE = { SEAT: 'SEAT', ANCILLARY: 'ANCILLARY' } as const;
-
-/** Tổng flightInfo.totalPrice (flightInfo có thể là object hoặc mảng) */
-const totalPriceOf = (data: MODELS.BookingRetrieveResponse): number =>
-    round2(toArray(data.flightInfo).reduce((s, f) => s + (f.totalPrice ?? 0), 0));
 
 export class BookingRetrieveValidator extends BaseValidator<MODELS.BookingRetrieveResponse> {
     protected readonly name = 'BookingRetrieveValidator';
@@ -41,7 +42,8 @@ export class BookingRetrieveValidator extends BaseValidator<MODELS.BookingRetrie
     // TẦNG 4: NGHIỆP VỤ
     // =====================================================================
 
-    validateBusiness(data: MODELS.BookingRetrieveResponse): void {
+    /** `exchanged`: booking đã đổi vé, không so giá vé (expectTicketPricesConsistent) */
+    validateBusiness(data: MODELS.BookingRetrieveResponse, { exchanged = false }: { exchanged?: boolean } = {}): void {
         const tag = bookingTag(data.pnrNumber);
 
         expect.soft(data.status, `${tag}: missing status`).toBeTruthy();
@@ -52,85 +54,27 @@ export class BookingRetrieveValidator extends BaseValidator<MODELS.BookingRetrie
         expect.soft(data.travelers?.length ?? 0, `${tag}: travelers is empty`).toBeGreaterThan(0);
         expect.soft(toArray(data.flightInfo).length, `${tag}: missing flightInfo`).toBeGreaterThan(0);
 
-        if (toArray(data.flightInfo).length > 0) this.validatePrices(data, tag);
-    }
-
-    /**
-     * Đối chiếu giá (theo script Postman):
-     * - Từng fare: price.total = base + taxes + serviceFee - commission - discount
-     * - flightInfo.totalPrice = Σ fares.total + seats + ancillaries
-     * - Có vé: vé chuyến bay (serviceType khác SEAT/ANCILLARY) bằng giá fare của đúng hành khách;
-     *   tổng mọi vé = totalPrice; tổng vé SEAT = tổng seats; tổng vé ANCILLARY = tổng ancillaries
-     */
-    private validatePrices(data: MODELS.BookingRetrieveResponse, tag: string): void {
-        const infos = toArray(data.flightInfo);
-        const fares = infos.flatMap((f) => f.fares ?? []);
-        const seatsTotal = sumPrices(infos.flatMap((f) => f.seats ?? []));
-        const ancillariesTotal = sumPrices(infos.flatMap((f) => f.ancillaries ?? []));
-        const totalPrice = totalPriceOf(data);
-
-        fares.forEach((f) => {
-            expect
-                .soft(
-                    round2(f.price?.total ?? 0),
-                    `${tag} Fare of traveler ${f.travelerId}: price.total differs from base + taxes + serviceFee - commission - discount (${fareTotalOf(f.price)}; ${fareComponentsOf(f.price)})`,
-                )
-                .toBeCloseTo(fareTotalOf(f.price), 2);
-        });
-
-        const expectedTotal = round2(sumPrices(fares) + seatsTotal + ancillariesTotal);
-        expect
-            .soft(totalPrice, `${tag}: flightInfo.totalPrice differs from fares + seats + ancillaries (${expectedTotal})`)
-            .toBeCloseTo(expectedTotal, 2);
-
-        const tickets = data.tickets ?? [];
-        if (tickets.length === 0) return;
-
-        const priceOf = (t: FlightTicket) => round2(t.price?.total ?? 0);
-        const sumOf = (items: FlightTicket[]) => round2(items.reduce((s, t) => s + priceOf(t), 0));
-        const seatTickets = tickets.filter((t) => t.serviceType === TICKET_SERVICE_TYPE.SEAT);
-        const ancillaryTickets = tickets.filter((t) => t.serviceType === TICKET_SERVICE_TYPE.ANCILLARY);
-        const flightTickets = tickets.filter((t) => !seatTickets.includes(t) && !ancillaryTickets.includes(t));
-
-        // Vé chuyến bay: giá bằng fare của đúng hành khách
-        flightTickets.forEach((t) => {
-            const tt = `${tag} ticket ${t.ticketNumber}`;
-            const fare = fares.find((f) => same(f.travelerId, t.travelerId));
-            expect.soft(fare, `${tt}: no fare for traveler ${t.travelerId}`).toBeDefined();
-            if (fare) {
-                expect
-                    .soft(priceOf(t), `${tt}: ticket price differs from fare price of traveler ${t.travelerId}`)
-                    .toBeCloseTo(round2(fare.price?.total ?? 0), 2);
-            }
-        });
-
-        const sumTickets = sumOf(tickets);
-        expect
-            .soft(totalPrice, `${tag}: flightInfo.totalPrice differs from sum of all ticket price.total (${sumTickets})`)
-            .toBeCloseTo(sumTickets, 2);
-        expect
-            .soft(sumOf(seatTickets), `${tag}: sum of SEAT ticket prices differs from sum of flightInfo.seats (${seatsTotal})`)
-            .toBeCloseTo(seatsTotal, 2);
-        expect
-            .soft(sumOf(ancillaryTickets), `${tag}: sum of ANCILLARY ticket prices differs from sum of flightInfo.ancillaries (${ancillariesTotal})`)
-            .toBeCloseTo(ancillariesTotal, 2);
+        if (toArray(data.flightInfo).length === 0) return;
+        expectFlightInfoPricesConsistent(tag, toArray(data.flightInfo), true);
+        if (!exchanged) expectTicketPricesConsistent(tag, data);
     }
 
     // =====================================================================
     // TẦNG 5: ĐỐI CHIẾU VỚI REQUEST
     // =====================================================================
 
-    /** Booking trả về phải đúng PNR (và hãng, nếu response có) đã yêu cầu */
+    /** Booking trả về phải đúng PNR (và hãng, nếu response có) đã yêu cầu. `skipAirline`: không so hãng (đã hoàn tất cả vé) */
     validateMatchesRequest(
         request: MODELS.BookingRetrieveRequest,
         data: MODELS.BookingRetrieveResponse,
+        { skipAirline = false }: { skipAirline?: boolean } = {},
     ): void {
         const tag = bookingTag(request.pnrNumber);
         expect.soft(
             same(data.pnrNumber, request.pnrNumber),
             `${tag}: pnrNumber in response (${data.pnrNumber}) differs from requested PNR`,
         ).toBe(true);
-        if (data.airline) {
+        if (data.airline && !skipAirline) {
             expect.soft(
                 same(data.airline, request.airline),
                 `${tag}: airline in response (${data.airline}) differs from requested airline (${request.airline})`,
@@ -161,6 +105,14 @@ export class BookingRetrieveValidator extends BaseValidator<MODELS.BookingRetrie
                 `${tag}: ticket ${n} from ticket issue is missing in retrieve`,
             ).toBe(true);
         });
+    }
+
+    /** Điều kiện để chạy bước sau trên vé (đổi vé): booking đã xuất vé. Dùng expect cứng, chưa có vé thì dừng flow */
+    validateReadyAfterTicketing(pnrNumber: string, data: MODELS.BookingRetrieveResponse): void {
+        expect(
+            TICKET_ISSUED_STATUSES,
+            `${bookingTag(pnrNumber)}: booking must be ticketed to continue, got status "${data.status}"`,
+        ).toContain(data.status);
     }
 
     /**
@@ -205,9 +157,194 @@ export class BookingRetrieveValidator extends BaseValidator<MODELS.BookingRetrie
         expect.soft(data.tickets?.length ?? 0, `${tag}: tickets must be empty after cancellation`).toBe(0);
     }
 
+    /** Retrieve sau Exchange: như validateAll, chỉ không so giá vé */
+    validateAllExchanged(response: ApiResponse<MODELS.BookingRetrieveResponse>): MODELS.BookingRetrieveResponse {
+        this.validateEnvelopeSuccess(response);
+        const data = this.validateSchemaNotEmpty(response);
+        this.validateBusiness(data, { exchanged: true });
+        return data;
+    }
+
+    /**
+     * Retrieve sau Exchange: booking vẫn đã xuất vé; chuyến bay (theo segment), giá, hành khách giống newBooking của Exchange.
+     * Phí đổi của từng hành khách (pricing, bước tính giá) nằm trong taxes với code PENALTY.
+     * Giá tự khớp đã kiểm ở validateBusiness, như mọi lần Retrieve.
+     * Hãng thuộc RETRIEVE_TICKET_CHECK_AIRLINES (VN, 9G) thì kiểm thêm tickets: có vé, đủ mọi số vé trong newBooking,
+     * vé chuyến bay cũ (`before`: Retrieve bước 6) có ticketType = EXCH.
+     */
+    validateExchanged(
+        request: MODELS.BookingRetrieveRequest,
+        before: MODELS.BookingRetrieveResponse,
+        newBooking: MODELS.BookingRetrieveResponse,
+        data: MODELS.BookingRetrieveResponse,
+        pricing: PricingExchangeIssueBookingResponse,
+    ): void {
+        const tag = bookingTag(request.pnrNumber);
+        expect.soft(TICKET_ISSUED_STATUSES, `${tag}: status "${data.status}" after exchange is not a ticketed status`)
+            .toContain(data.status);
+
+        expectFlightsMatch(
+            tag,
+            segmentKeysOf(data.flightInfo),
+            'exchange',
+            segmentKeysOf(newBooking.flightInfo).map((key, i) => ({ label: `segment ${i + 1}`, key })),
+            'segment',
+        );
+        expectPricesMatch(tag, snapshotOfFlightInfos(data.flightInfo), 'exchange', snapshotOfFlightInfos(newBooking.flightInfo), {
+            detailed: true,
+        });
+
+        expectPenaltiesMatch(tag, toArray(data.flightInfo), pricing);
+
+        if (!RETRIEVE_TICKET_CHECK_AIRLINES.includes(request.airline)) return;
+
+        const ticketNumbers = (data.tickets ?? []).map((t) => t.ticketNumber);
+        expect.soft(ticketNumbers.length, `${tag}: no ticket after exchange`).toBeGreaterThan(0);
+        (newBooking.tickets ?? []).forEach(({ ticketNumber }) => {
+            expect.soft(
+                ticketNumbers.some((n) => same(n, ticketNumber)),
+                `${tag}: ticket ${ticketNumber} from exchange is missing in retrieve`,
+            ).toBe(true);
+        });
+        expectOldTicketsExchanged(tag, request.airline, before, data);
+    }
+
+    /**
+     * Retrieve sau Refund: envelope + schema, không chạy validateBusiness
+     * (tài liệu chưa ghi flightInfo / giá của booking sau khi hoàn vé, hoàn hết vé có thể không còn flightInfo)
+     */
+    validateAllRefunded(response: ApiResponse<MODELS.BookingRetrieveResponse>): MODELS.BookingRetrieveResponse {
+        this.validateEnvelopeSuccess(response);
+        return this.validateSchemaNotEmpty(response);
+    }
+
+    /**
+     * Retrieve sau Refund.
+     * Hoàn tất cả vé (refundAll, provider 1G): status là CANCELLED_STATUS, airline là FULLY_REFUNDED_AIRLINE, tickets rỗng.
+     * Hoàn theo listTicket (VN, 9G): status theo hãng, hoàn một phần hay hết vé đều như nhau
+     * (REFUNDED_STATUS_BY_AIRLINE: VN TICKETED, 9G HOLD); systemStatus là REFUNDED khi đã hoàn hết vé FLIGHT,
+     * giống status khi chỉ hoàn một phần. Vé đã hoàn (FLIGHT và dịch vụ) vẫn còn trong tickets với ticketType REFUNDED_TICKET_TYPE (RFND),
+     * mọi vé không chọn (FLIGHT và dịch vụ) giữ nguyên. "Hoàn hết" chỉ tính vé FLIGHT.
+     */
+    validateRefunded(
+        pnrNumber: string,
+        refundedTickets: string[],
+        before: MODELS.BookingRetrieveResponse,
+        data: MODELS.BookingRetrieveResponse,
+        { airline, refundAll }: { airline: string; refundAll: boolean },
+    ): void {
+        const tag = bookingTag(pnrNumber);
+        const after = data.tickets ?? [];
+        if (refundAll) {
+            expect.soft(data.status, `${tag}: status (${data.status}) != expected (${CANCELLED_STATUS})`)
+                .toBe(CANCELLED_STATUS);
+            expect.soft(data.airline, `${tag}: airline (${data.airline}) != expected (${FULLY_REFUNDED_AIRLINE})`)
+                .toBe(FULLY_REFUNDED_AIRLINE);
+            expect.soft(after.length, `${tag}: tickets count (${after.length}) != expected (0)`).toBe(0);
+            return;
+        }
+
+        const allRefunded = flightTicketNumbersOf(before).every((n) => refundedTickets.some((r) => same(r, n)));
+        const status = REFUNDED_STATUS_BY_AIRLINE[airline] ?? REFUNDED_BOOKING_STATUS;
+        const systemStatus = allRefunded ? FULLY_REFUNDED_SYSTEM_STATUS : status;
+        expect.soft(data.status, `${tag}: status (${data.status}) != expected (${status})`)
+            .toBe(status);
+        expect.soft(data.systemStatus, `${tag}: systemStatus (${data.systemStatus}) != expected (${systemStatus})`)
+            .toBe(systemStatus);
+
+        refundedTickets.forEach((n) => {
+            const ticket = after.find((t) => same(t.ticketNumber, n));
+            expect.soft(ticket, `${tag}: refunded ticket ${n} is missing`).toBeDefined();
+            if (!ticket) return;
+            expect.soft(ticket.ticketType, `${tag}: ticket ${n} ticketType (${ticket.ticketType}) != expected (${REFUNDED_TICKET_TYPE})`)
+                .toBe(REFUNDED_TICKET_TYPE);
+        });
+        expectTicketsUnchanged(tag, before.tickets ?? [], after, refundedTickets);
+    }
+
+    /**
+     * Retrieve PNR cũ / PNR mới sau Divide: envelope + schema, không chạy validateBusiness
+     * (tài liệu chưa ghi giá của từng PNR sau khi tách). Kiểm hành khách, vé: DivideBookingValidator
+     */
+    validateAllDivided(response: ApiResponse<MODELS.BookingRetrieveResponse>): MODELS.BookingRetrieveResponse {
+        this.validateEnvelopeSuccess(response);
+        return this.validateSchemaNotEmpty(response);
+    }
+
+    /**
+     * Retrieve sau Void: envelope + schema, không chạy validateBusiness
+     * (tài liệu chưa ghi flightInfo / giá của booking sau khi void)
+     */
+    validateAllVoided(response: ApiResponse<MODELS.BookingRetrieveResponse>): MODELS.BookingRetrieveResponse {
+        this.validateEnvelopeSuccess(response);
+        return this.validateSchemaNotEmpty(response);
+    }
+
+    /**
+     * Retrieve sau Void.
+     * Void tất cả, không huỷ PNR: status là FULLY_VOIDED_STATUS, systemStatus là FULLY_VOIDED_SYSTEM_STATUS;
+     * mọi vé đã void vẫn còn trong tickets, thông tin hành khách giống trước khi void.
+     * Có huỷ PNR (cancelPnr): status là CANCELLED_STATUS.
+     * Void một phần: mọi vé không chọn (FLIGHT và dịch vụ) giữ nguyên; chưa kiểm status / systemStatus (chờ xác nhận).
+     * Void một phần hoặc có huỷ PNR: vé đã void có thể không còn trong tickets (chờ xác nhận).
+     * Mọi case: vé đã void còn trong tickets phải có ticketType VOIDED_TICKET_TYPE và voided = true.
+     * Mọi vé (FLIGHT và dịch vụ) còn trong tickets, đã void hay không, có giá (price) giống trước khi void.
+     * Vé dịch vụ là vé riêng: có trong voidedTickets thì kiểm như vé FLIGHT.
+     */
+    validateVoided(
+        pnrNumber: string,
+        voidedTickets: string[],
+        before: MODELS.BookingRetrieveResponse,
+        data: MODELS.BookingRetrieveResponse,
+        { voidAll, cancelPnr }: { voidAll: boolean; cancelPnr: boolean },
+    ): void {
+        const tag = bookingTag(pnrNumber);
+        const after = data.tickets ?? [];
+        const beforeTickets = before.tickets ?? [];
+        expectTicketPricesUnchanged(tag, beforeTickets, after);
+        after
+            .filter((t) => voidedTickets.some((n) => same(n, t.ticketNumber)))
+            .forEach(({ ticketNumber, ticketType, voided }) => {
+                expect.soft(ticketType, `${tag}: ticket ${ticketNumber} ticketType (${ticketType}) != expected (${VOIDED_TICKET_TYPE})`)
+                    .toBe(VOIDED_TICKET_TYPE);
+                expect.soft(voided, `${tag}: ticket ${ticketNumber} voided (${voided}) != expected (true)`).toBe(true);
+            });
+        if (voidAll && !cancelPnr) {
+            expect.soft(data.status, `${tag}: status (${data.status}) != expected (${FULLY_VOIDED_STATUS})`)
+                .toBe(FULLY_VOIDED_STATUS);
+            expect.soft(data.systemStatus, `${tag}: systemStatus (${data.systemStatus}) != expected (${FULLY_VOIDED_SYSTEM_STATUS})`)
+                .toBe(FULLY_VOIDED_SYSTEM_STATUS);
+            voidedTickets.forEach((n) => {
+                const isPresent = after.some((t) => same(t.ticketNumber, n));
+                expect.soft(isPresent, `${tag}: voided ticket ${n} is missing`).toBe(true);
+            });
+            expectTicketTravelersUnchanged(tag, before.tickets ?? [], after, voidedTickets);
+            return;
+        }
+        if (cancelPnr) {
+            expect.soft(data.status, `${tag}: status (${data.status}) != expected (${CANCELLED_STATUS})`).toBe(CANCELLED_STATUS);
+        }
+        expectTicketsUnchanged(tag, beforeTickets, after, voidedTickets);
+    }
+
+    /** Chuyến bay không đổi so với Create booking: đúng các itinerary của PNR, không thiếu, không thừa */
+    validateItinerariesMatchCreated(created: CreatedBooking, data: MODELS.BookingRetrieveResponse): void {
+        expectFlightsMatch(
+            bookingTag(created.pnrNumber),
+            flightKeysOf(data.flightInfo),
+            'create',
+            created.flightKeys.map((key, i) => ({ label: `itinerary ${i + 1}`, key })),
+        );
+    }
+
     /** Giá không đổi so với Create booking: totalPrice và price.total của từng hành khách của PNR */
     validatePricesMatchCreated(created: CreatedBooking, data: MODELS.BookingRetrieveResponse): void {
         const tag = bookingTag(created.pnrNumber);
-        expectPricesMatch(tag, 'retrieve', snapshotOfFlightInfos(data.flightInfo), 'create', created.price);
+        expectPricesMatch(tag, snapshotOfFlightInfos(data.flightInfo), 'create', created.price, { detailed: true });
+    }
+
+    /** Ghế và dịch vụ giống lúc Create booking, cùng PNR, so cả itineraryId (specs/flows/booking.md 6.6a) */
+    validateAddOnsMatchCreated(created: CreatedBooking, data: MODELS.BookingRetrieveResponse): void {
+        expectAddOnsMatch(bookingTag(created.pnrNumber), snapshotOfAddOns(data.flightInfo), 'create', created.addOns);
     }
 }

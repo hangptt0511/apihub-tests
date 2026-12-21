@@ -88,6 +88,20 @@ export abstract class BaseValidator<TData> {
         }
     }
 
+    /**
+     * Schema của riêng các item đã chọn (offer, ghế, dịch vụ) trong response dạng danh sách; item không chọn không kiểm.
+     * Ném một lỗi liệt kê mọi field sai của mọi item, mỗi item có `label` (tiếng Anh) đứng trước.
+     */
+    protected validateItemsSchema(schema: ZodTypeAny, items: { label: string; data: unknown }[]): void {
+        const issues = items.flatMap(({ label, data }) => {
+            const result = schema.safeParse(data);
+            return result.success ? [] : [`${label}:\n${formatZodIssues(result.error, data)}`];
+        });
+        if (issues.length > 0) {
+            throw new Error(`[${this.name}] Schema validation failed:\n${issues.join('\n')}`);
+        }
+    }
+
     /** Như validateSchema, và yêu cầu data không null, không phải mảng rỗng, qua được assertUsable */
     validateSchemaNotEmpty(response: ApiResponse<TData>): TData {
         this.validateSchema(response);

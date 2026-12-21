@@ -23,7 +23,7 @@ export const BookingRetrieveResponseSchema = z.object({
     provider: optional(z.string()),
     pnrNumber: optional(z.string()),
     orderNumber: optional(z.string()),
-    // Tài liệu ghi List string, Create booking trả string: cho phép cả hai
+    // Tùy provider trả string hoặc mảng string: cho phép cả hai
     airlinePnrNumbers: optional(z.union([z.string(), z.array(z.string())])),
     status: optional(z.string()),
     airline: optional(z.string()),

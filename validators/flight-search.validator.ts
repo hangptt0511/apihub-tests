@@ -1,12 +1,12 @@
 import { expect } from '@playwright/test';
 import { ApiResponse } from '../core/types';
 import * as MODELS from '../models/flight-search.model';
-import { FlightSearchResponseSchema } from '../schemas/flight-search.schema';
+import { FlightOfferSchema, FlightSearchResponseSchema } from '../schemas/flight-search.schema';
 import { BaseValidator } from './base.validator';
 import { FlightContext } from '../core/flight-context';
 import { SelectionCriteria, TripSelection } from '../models/flight-search.model';
 import {
-    fareComponentsOf,
+    fareTotalMismatchMessage,
     fareTotalOf,
     findOffersForTrip,
     isItineraryMatch,
@@ -14,6 +14,7 @@ import {
     round2,
     selectOfferCandidates,
     selectOffers,
+    type FareFilter,
     type TripCandidate,
 } from '../utils/flight.utils';
 import type { Price } from '../models/confirm-price.model';
@@ -24,6 +25,12 @@ type FlightOffer = MODELS.FlightSearchResponse;
 
 const toMs = (s: string): number => new Date(s).getTime();
 
+/** Điều kiện isNdc, feature cần hỗ trợ và hãng đã loại cho message "No offer found", không lọc thì bỏ trống */
+const ndcText = (c?: SelectionCriteria): string =>
+    (c?.isNdc == null ? '' : ` | isNdc: ${c.isNdc}`) +
+    (c?.features?.length ? ` | features: ${c.features.join(', ')}` : '') +
+    (c?.excludeAirlines?.size ? ` | excluded airlines: ${[...c.excludeAirlines].join(', ')}` : '');
+
 /** "PT2H10M" -> 130 (phút) */
 const durationToMin = (d: string): number => {
     const m = /^PT(?:(\d+)H)?(?:(\d+)M)?$/.exec(d);
@@ -31,15 +38,29 @@ const durationToMin = (d: string): number => {
 };
 
 export class FlightSearchValidator extends BaseValidator<FlightOffer[]> {
-    protected readonly name = 'FlightSearchValidator';
+    protected readonly name: string = 'FlightSearchValidator';
     protected readonly schema = FlightSearchResponseSchema;
 
-    /** Gộp envelope + schema + nghiệp vụ, dùng cho test happy path */
+    /**
+     * Envelope + danh sách offer không rỗng. Không kiểm schema ở đây: Search trả rất nhiều offer,
+     * flow chỉ kiểm offer đã chọn (validateSelectedOfferSchema). Cần kiểm cả danh sách thì gọi validateSchema.
+     */
     validateAll(response: ApiResponse<FlightOffer[]>): FlightOffer[] {
         this.validateEnvelopeSuccess(response);
-        const offers = this.validateSchemaNotEmpty(response);
+        const offers = response.data;
+        if (!Array.isArray(offers)) {
+            throw new Error(`[${this.name}] data must be an array`);
+        }
+        if (offers.length === 0) {
+            throw new Error(`[${this.name}] data is empty`);
+        }
         //this.validateBusiness(offers);
         return offers;
+    }
+
+    /** Schema của riêng offer đã chọn, ném lỗi liệt kê mọi field sai. Gọi trước khi dùng offer cho bước sau */
+    validateSelectedOfferSchema({ tripIndex, flightOfferId, offer }: TripCandidate): void {
+        this.validateItemsSchema(FlightOfferSchema, [{ label: `Trip ${tripIndex} offer ${flightOfferId}`, data: offer }]);
     }
 
     // =====================================================================
@@ -159,7 +180,7 @@ export class FlightSearchValidator extends BaseValidator<FlightOffer[]> {
         expect.soft(fares.length, `${tag}: fares is empty`).toBeGreaterThan(0);
 
         fares.forEach((f) => {
-            const ft = `${tag} Fare of traveler ${f.travelerId}`;
+            const ft = `${tag} fares.travelerId (${f.travelerId})`;
             const price = f.price as unknown as Price;
             // Em bé có thể được miễn phí (price.total = 0): không kiểm > 0
             if (String(f.travelerType) !== TravelerType.INFANT) {
@@ -168,7 +189,7 @@ export class FlightSearchValidator extends BaseValidator<FlightOffer[]> {
             expect
                 .soft(
                     round2(f.price?.total ?? 0),
-                    `${ft}: price.total differs from base + taxes + serviceFee - commission - discount (${fareTotalOf(price)}; ${fareComponentsOf(price)})`,
+                    fareTotalMismatchMessage(ft, price, false),
                 )
                 .toBeCloseTo(fareTotalOf(price), 2);
         });
@@ -176,7 +197,7 @@ export class FlightSearchValidator extends BaseValidator<FlightOffer[]> {
         const sumFares = round2(fares.reduce((s, f) => s + (f.price?.total ?? 0), 0));
         expect.soft(fo.totalPrice, `${tag}: totalPrice must be > 0`).toBeGreaterThan(0);
         expect
-            .soft(round2(fo.totalPrice ?? 0), priceMismatchMessage(tag, 'totalPrice', round2(fo.totalPrice ?? 0), 'fares', sumFares))
+            .soft(round2(fo.totalPrice ?? 0), priceMismatchMessage(`${tag} totalPrice`, round2(fo.totalPrice ?? 0), 'fares', sumFares))
             .toBeCloseTo(sumFares, 2);
     }
 
@@ -220,7 +241,7 @@ export class FlightSearchValidator extends BaseValidator<FlightOffer[]> {
     validateOffersMatchRequest(request: MODELS.FlightSearchRequest, offers: FlightOffer[]): void {
         offers.forEach((offer) => {
             const matched = request.originDestinations.some((dest) =>
-                offer.itineraries.some((it) => isItineraryMatch(it, dest)),
+                offer.itineraries?.some((it) => isItineraryMatch(it, dest)),
             );
             expect
                 .soft(matched, `Offer ${offer.flightOfferId} does not match any trip in request`)
@@ -268,7 +289,7 @@ export class FlightSearchValidator extends BaseValidator<FlightOffer[]> {
             const c = criteriaPerTrip[i];
             const label =
                 `trip ${i + 1} (${d.originLocationCode}->${d.destinationLocationCode}` +
-                ` | airline: ${c?.airline ?? 'any'} | provider: ${c?.provider ?? 'any'})`;
+                ` | airline: ${c?.airline ?? 'any'} | provider: ${c?.provider ?? 'any'}${ndcText(c)})`;
 
             expect(s, `No offer found for ${label}`).toBeDefined();
             expect(s!.fareOptionId, `Empty fareOptionId at ${label}`).toBeTruthy();
@@ -280,7 +301,7 @@ export class FlightSearchValidator extends BaseValidator<FlightOffer[]> {
     }
 
     // ---------------------------------------------------------------------
-    // Chọn có retry (specs/booking-retry.md): tách "có dữ liệu không" khỏi assert
+    // Chọn có retry (specs/flows/booking.md mục 10): tách "có dữ liệu không" khỏi assert
     // ---------------------------------------------------------------------
 
     /** Search thành công nhưng không có offer nào (data = []): thiếu dữ liệu, không phải lỗi API */
@@ -296,11 +317,12 @@ export class FlightSearchValidator extends BaseValidator<FlightOffer[]> {
     /**
      * Ứng viên của từng chặng, không assert: chặng không còn ứng viên thì mảng rỗng, flow quyết định retry.
      * `exclude`: khoá chuyến (offerFlightKey) đã thất bại ở lượt trước.
+     * `acceptFare`: chỉ nhận fareOption thoả điều kiện (ví dụ hạng vé đổi được), offer không có fareOption nào thoả thì bỏ.
      */
     selectCandidates(
-        request: MODELS.FlightSearchRequest,
+        request: Pick<MODELS.FlightSearchRequest, 'originDestinations'>,
         offers: FlightOffer[],
-        options: { criteriaPerTrip?: SelectionCriteria[]; tripIndexes?: number[]; exclude?: ReadonlySet<string>; max: number },
+        options: { criteriaPerTrip?: SelectionCriteria[]; tripIndexes?: number[]; exclude?: ReadonlySet<string>; acceptFare?: FareFilter; max: number },
     ): TripCandidate[][] {
         return selectOfferCandidates(offers, request, options);
     }
@@ -310,7 +332,7 @@ export class FlightSearchValidator extends BaseValidator<FlightOffer[]> {
      * `attemptsNote`: tóm tắt các lượt đã thử (tiếng Anh), ví dụ "after 3 attempts (dates: +0, +1, +3)".
      */
     validateHasCandidates(
-        request: MODELS.FlightSearchRequest,
+        request: Pick<MODELS.FlightSearchRequest, 'originDestinations'>,
         candidates: TripCandidate[][],
         criteriaPerTrip: SelectionCriteria[] = [],
         attemptsNote = '',
@@ -320,7 +342,7 @@ export class FlightSearchValidator extends BaseValidator<FlightOffer[]> {
             const c = criteriaPerTrip[i];
             const label =
                 `trip ${list[0]?.tripIndex ?? i + 1} (${d.originLocationCode}->${d.destinationLocationCode} ${d.departureDate}` +
-                ` | airline: ${c?.airline ?? 'any'} | provider: ${c?.provider ?? 'any'})`;
+                ` | airline: ${c?.airline ?? 'any'} | provider: ${c?.provider ?? 'any'}${ndcText(c)})`;
             expect(list.length, `No offer found for ${label}${attemptsNote ? ` ${attemptsNote}` : ''}`).toBeGreaterThan(0);
         });
     }

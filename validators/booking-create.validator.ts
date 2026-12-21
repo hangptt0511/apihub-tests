@@ -7,20 +7,30 @@ import { FlightContext } from '../core/flight-context';
 import { CreatedBooking } from '../models/flight-order.model';
 import {
     asTicket,
-    fareComponentsOf,
+    expectedFlightsOf,
+    fareTotalMismatchMessage,
     fareTotalOf,
+    flightKeysOf,
+    groupTripsByOffer,
     itineraryFlightKey,
     bookingTag,
+    priceMismatchMessage,
     round2,
+    totalPriceMismatchMessage,
     sumPrices,
     toArray,
+    type TripCandidate,
 } from '../utils/flight.utils';
 import type { ConfirmedQuotation } from '../models/confirm-price.model';
 import { failedLegsOf, type LegRef } from '../utils/booking-retry.util';
 import { same, takeMatch } from '../validators/confirm-price.validator';
-import { BOOKING_STATUSES } from '../models/enums';
+import { BOOKING_STATUSES, TICKET_SERVICE_TYPE } from '../models/enums';
 import { snapshotOfFlightInfos } from '../utils/price.util';
+import { snapshotOfAddOns } from '../utils/add-on.util';
+import { expectAddOnListsMatch } from './add-on-match.validator';
+import { expectFlightListsMatch } from './flight-match.validator';
 import { expectPriceListsMatch } from './price-match.validator';
+import { expectSeatListsMatch } from './seat-match.validator';
 
 type Booking = FO_MODELS.Booking;
 type BookingFlightInfo = FO_MODELS.BookingFlightInfo;
@@ -97,7 +107,7 @@ export class BookingCreateValidator extends BaseValidator<FO_MODELS.SuccessBooki
             expect
                 .soft(
                     round2(f.price?.total ?? 0),
-                    `${tag} Fare of traveler ${f.travelerId}: price.total differs from base + taxes + serviceFee - commission - discount (${fareTotalOf(f.price)}; ${fareComponentsOf(f.price)})`,
+                    fareTotalMismatchMessage(`${tag} fares.travelerId (${f.travelerId})`, f.price),
                 )
                 .toBeCloseTo(fareTotalOf(f.price), 2);
         });
@@ -105,8 +115,10 @@ export class BookingCreateValidator extends BaseValidator<FO_MODELS.SuccessBooki
         const tickets = (booking.tickets ?? []).map(asTicket);
 
         if (tickets.length > 0) {
-            // CÓ VÉ: giá từng vé khớp fare của đúng hành khách, tổng giá vé = totalPrice
-            tickets.forEach((t) => {
+            // CÓ VÉ: giá từng vé chuyến bay khớp fare của đúng hành khách, tổng giá mọi vé = totalPrice.
+            // Vé ghế / dịch vụ (VN, 9G xuất vé riêng) chỉ tính vào tổng
+            const serviceTypes: readonly string[] = Object.values(TICKET_SERVICE_TYPE);
+            tickets.filter((t) => !serviceTypes.includes(t.serviceType ?? '')).forEach((t) => {
                 const tt = `${tag} ticket ${t.ticketNumber}`;
                 const fare = fares.find((f) => f.travelerId === t.travelerId);
 
@@ -120,14 +132,14 @@ export class BookingCreateValidator extends BaseValidator<FO_MODELS.SuccessBooki
 
             const sumTickets = round2(tickets.reduce((s, t) => s + (t.price?.total ?? 0), 0));
             expect
-                .soft(expectedTotal, `${tag}: flightInfo.totalPrice differs from sum of ticket price.total (${sumTickets})`)
+                .soft(expectedTotal, priceMismatchMessage(`${tag} flightInfo.totalPrice`, expectedTotal, 'sum of tickets', sumTickets))
                 .toBeCloseTo(sumTickets, 2);
         } else {
             // CHƯA CÓ VÉ: totalPrice = Σ fares.total + seats + ancillaries (phí, hoa hồng, giảm giá đã nằm trong fares.total)
-            const sum = round2(sumPrices(fares) + sumPrices(seats) + sumPrices(ancillaries));
+            const parts = { fares: sumPrices(fares), seats: sumPrices(seats), ancillaries: sumPrices(ancillaries) };
             expect
-                .soft(expectedTotal, `${tag}: no tickets yet, so totalPrice must equal fares + seats + ancillaries (${sum})`)
-                .toBeCloseTo(sum, 2);
+                .soft(expectedTotal, totalPriceMismatchMessage(tag, expectedTotal, parts))
+                .toBeCloseTo(round2(parts.fares + parts.seats + parts.ancillaries), 2);
         }
     }
 
@@ -135,7 +147,7 @@ export class BookingCreateValidator extends BaseValidator<FO_MODELS.SuccessBooki
     // TẦNG 5: ĐỐI CHIẾU VỚI REQUEST + LƯU BIẾN CHO API SAU
     // =====================================================================
 
-    /** Giá, tiền tệ, hành khách và ghế trong response phải khớp với request đã gửi */
+    /** Giá, tiền tệ, hành khách và dịch vụ trong response phải khớp với request đã gửi (ghế: validateSeatsMatchRequest) */
     validateMatchesRequest(request: FO_MODELS.FlightOrderRequest, data: FO_MODELS.SuccessBooking): void {
         const bookings = data.bookings ?? [];
         const infos = bookings.flatMap(infosOf);
@@ -159,43 +171,18 @@ export class BookingCreateValidator extends BaseValidator<FO_MODELS.SuccessBooki
             expect.soft(travelerIds.has(t.id), `Traveler ${t.id} not found in response`).toBe(true);
         });
 
-        // --- Ghế và dịch vụ đã chọn ---
+        // --- Dịch vụ đã chọn ---
         // Nếu số booking bằng số flightOfferRequest (mỗi chặng một booking) thì đối chiếu theo vị trí
         // để hai chặng không lẫn nhau. Nếu khác (ví dụ một booking gộp cả hai chặng) thì gộp hết.
         const pairByIndex = bookings.length === request.flightOfferRequests.length;
         const infosOfOffer = (index: number) => (pairByIndex ? infosOf(bookings[index]) : infos);
 
-        const allSeats = infos.flatMap((f) => f.seats ?? []);
         const allAncillaries = infos.flatMap((f) => f.ancillaries ?? []);
-        const usedSeats = new Set<(typeof allSeats)[number]>();
         const usedAncillaries = new Set<(typeof allAncillaries)[number]>();
 
         request.flightOfferRequests.forEach((fo, index) => {
             const offerInfos = infosOfOffer(index);
-            const seats = offerInfos.flatMap((f) => f.seats ?? []);
             const ancillaries = offerInfos.flatMap((f) => f.ancillaries ?? []);
-
-            (fo.seatOfferRequests ?? []).forEach((req) => {
-                const candidates = seats.filter(
-                    (s) =>
-                        same(s.travelerId, req.travelerId) &&
-                        same(s.segmentId, req.segmentId) &&
-                        same(s.rowNumber, req.rowNumber) &&
-                        same(s.columnId, req.columnId),
-                );
-                const found = takeMatch(candidates, usedSeats, req.itineraryId);
-                const actual =
-                    seats
-                        .filter((s) => same(s.travelerId, req.travelerId))
-                        .map((s) => `${s.rowNumber}${s.columnId} (${s.itineraryId}-${s.segmentId})`)
-                        .join(', ') || 'no seats';
-                expect
-                    .soft(
-                        found,
-                        `Trip ${index + 1}: seat ${req.rowNumber}${req.columnId} (traveler ${req.travelerId}) not found in booking. Seats of this traveler in booking: ${actual}`,
-                    )
-                    .toBeDefined();
-            });
 
             // Đối chiếu theo category + traveler (+ itinerary), vì response không trả lại id dịch vụ
             (fo.ancillaryOfferRequests ?? []).forEach((req) => {
@@ -214,15 +201,57 @@ export class BookingCreateValidator extends BaseValidator<FO_MODELS.SuccessBooki
     }
 
     /**
+     * Ghế đã đặt đúng ghế đã chọn: đủ, không thừa, `name` khớp hàng + cột.
+     * Số booking = số flightOfferRequest thì so theo vị trí; khác (gộp / tách PNR) thì so cả order.
+     */
+    validateSeatsMatchRequest(request: FO_MODELS.FlightOrderRequest, data: FO_MODELS.SuccessBooking): void {
+        expectSeatListsMatch(
+            'create',
+            (data.bookings ?? []).map((b, i) => ({
+                tag: bookingTag(b.pnrNumber, i + 1),
+                seats: infosOf(b).flatMap((f) => f.seats ?? []),
+            })),
+            request.flightOfferRequests.map((fo) => fo.seatOfferRequests ?? []),
+            `Order ${data.orderNumber ?? '-'}`,
+        );
+    }
+
+    /**
      * Giá không đổi so với Confirm price của cùng lượt (specs/price-match.md mục 4.3): giá vé, ghế + dịch vụ,
      * từng fare theo travelerId, currency. Số booking = số quotation thì so theo vị trí; khác (gộp / tách PNR) thì so cả order.
      */
     validatePricesMatchConfirm(quotations: ConfirmedQuotation[], data: FO_MODELS.SuccessBooking): void {
         expectPriceListsMatch(
-            'create',
             (data.bookings ?? []).map((b, i) => ({ tag: bookingTag(b.pnrNumber, i + 1), price: snapshotOfFlightInfos(infosOf(b)) })),
             'confirm',
             quotations.map((q) => ({ tag: `Quotation ${q.quotationIndex}`, price: q.price })),
+            `Order ${data.orderNumber ?? '-'}`,
+            { detailed: true },
+        );
+    }
+
+    /**
+     * Ghế và dịch vụ giống Confirm price của cùng lượt (specs/flows/booking.md 5.7a): không thiếu, không thừa, cùng giá từng phần tử.
+     * Số booking = số quotation thì so theo vị trí; khác (gộp / tách PNR) thì so cả order, bỏ itineraryId.
+     */
+    validateAddOnsMatchConfirm(quotations: ConfirmedQuotation[], data: FO_MODELS.SuccessBooking): void {
+        expectAddOnListsMatch(
+            (data.bookings ?? []).map((b, i) => ({ tag: bookingTag(b.pnrNumber, i + 1), addOns: snapshotOfAddOns(infosOf(b)) })),
+            'confirm',
+            quotations.map((q) => ({ tag: `Quotation ${q.quotationIndex}`, addOns: q.addOns })),
+            `Order ${data.orderNumber ?? '-'}`,
+        );
+    }
+
+    /**
+     * Chuyến bay đã đặt đúng chuyến đã chọn ở Search, không thiếu, không thừa itinerary. `trips`: chuyến đã chọn của lượt này
+     * theo thứ tự gửi request. Số booking = số offer thì so theo vị trí; khác (gộp / tách PNR) thì so cả order.
+     */
+    validateItinerariesMatchSearch(trips: TripCandidate[], data: FO_MODELS.SuccessBooking): void {
+        expectFlightListsMatch(
+            (data.bookings ?? []).map((b, i) => ({ tag: bookingTag(b.pnrNumber, i + 1), keys: flightKeysOf(b.flightInfo) })),
+            'search',
+            groupTripsByOffer(trips).map(expectedFlightsOf),
             `Order ${data.orderNumber ?? '-'}`,
         );
     }
@@ -240,10 +269,10 @@ export class BookingCreateValidator extends BaseValidator<FO_MODELS.SuccessBooki
     }
 
     /**
-     * Lưu orderNumber, pnrNumber và totalPrice của từng booking vào context.
+     * Lưu orderNumber, pnrNumber và totalPrice của từng booking vào context, kèm `issueTicket` của request đã gửi.
      * Dùng expect cứng vì thiếu PNR thì các bước sau (lấy chi tiết, xuất vé, hủy) không chạy được.
      */
-    selectAndStore(data: FO_MODELS.SuccessBooking, context: FlightContext): CreatedBooking[] {
+    selectAndStore(data: FO_MODELS.SuccessBooking, context: FlightContext, issueTicket = false): CreatedBooking[] {
         const stored: CreatedBooking[] = (data.bookings ?? []).map((b, i) => {
             const total = round2(infosOf(b).reduce((s, f) => s + (f.totalPrice ?? 0), 0));
             const tag = bookingTag(b.pnrNumber, i + 1);
@@ -255,6 +284,9 @@ export class BookingCreateValidator extends BaseValidator<FO_MODELS.SuccessBooki
                 pnrNumber: b.pnrNumber!,
                 totalPrice: total,
                 price: snapshotOfFlightInfos(infosOf(b)),
+                flightKeys: flightKeysOf(b.flightInfo),
+                addOns: snapshotOfAddOns(infosOf(b)),
+                issueTicket,
                 status: b.status ? String(b.status) : undefined,
                 // Retrieve / xuất vé cần hãng: thiếu booking.airline thì lấy hãng xuất vé của flightInfo
                 airline: b.airline || infosOf(b)[0]?.selectedValidatingAirlineCode,
@@ -268,7 +300,7 @@ export class BookingCreateValidator extends BaseValidator<FO_MODELS.SuccessBooki
     }
 
     // =====================================================================
-    // CREATE BOOKING LỖI CÓ RETRY (specs/booking-retry.md mục 3.4)
+    // CREATE BOOKING LỖI CÓ RETRY (specs/flows/booking.md mục 10.4)
     // =====================================================================
 
     /**

@@ -1,11 +1,12 @@
 // flow/booking-log.adapter.ts
 /**
- * Adapter log của flow booking (specs/test-logging.md mục 6.1, specs/booking-retry.md mục 6).
+ * Adapter log của flow booking (specs/test-logging.md mục 6.1, specs/flows/booking.md mục 10.5).
  * Hàm thuần: không đọc env, không import fixture hay Playwright. Seed do flow truyền vào.
  */
 import type { BookingScenario } from '../data/booking.data';
 import type { ApiResponse } from '../core/types';
 import type * as FO_MODELS from '../models/flight-order.model';
+import { ACCOUNTING_CHECK_LABEL } from '../models/accounting-webhook.model';
 import { formatExpected, type AdapterOutput, type StepPosition, type TestLogAdapter } from '../utils/test-log.util';
 import { bookingTag } from '../utils/flight.utils';
 
@@ -86,6 +87,8 @@ export function createBookingLogAdapter(scenario: BookingScenario): BookingLogAd
         // Hàng đã có PNR (bước con nhãn PNR): bỏ tag "Booking (<PNR>)" ở đầu dòng lỗi, report giữ nguyên message
         shortenFailure(line: string, row: StepPosition): string {
             if (!row.label) return line;
+            // Hàng webhook kế toán: PNR đã có ở dòng order / pnr cuối khối log
+            if (row.label === ACCOUNTING_CHECK_LABEL) return line.replace(/^Booking \([^)]*\) accounting (?:body|webhook):?\s+/, '');
             const tag = bookingTag(row.label);
             if (!line.startsWith(tag)) return line;
             return line.slice(tag.length).replace(/^:?\s+/, '');

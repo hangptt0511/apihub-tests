@@ -2,7 +2,7 @@
 /**
  * Dựng và gộp PriceSnapshot (specs/price-match.md mục 3.1, 3.3). Hàm thuần, không assert.
  */
-import type { FareSnapshot, PriceSnapshot } from '../models/price.model';
+import type { FarePriceParts, FareSnapshot, PriceSnapshot } from '../models/price.model';
 
 // Không import flight.utils: flight.utils dùng snapshotOfFareOption lúc chọn chuyến, tránh import vòng
 const round2 = (n: number): number => Math.round(n * 100) / 100;
@@ -14,7 +14,14 @@ const sumTotals = (items: PricedItem[]): number => round2(items.reduce((s, x) =>
 interface FareLike {
     travelerId?: string | null;
     travelerType?: unknown;
-    price?: { total?: number | null } | null;
+    price?: {
+        total?: number | null;
+        base?: number | null;
+        taxes?: number | { amount?: number | null }[] | null;
+        serviceFee?: number | null;
+        commission?: number | null;
+        discount?: number | null;
+    } | null;
 }
 
 interface PricedItem {
@@ -37,7 +44,31 @@ export interface FlightInfoLike {
     ancillaries?: PricedItem[] | null;
 }
 
-/** travelerId → fare; một travelerId ở nhiều flightInfo thì cộng total, giữ type đầu tiên */
+/** Thành phần giá của một fare (taxes là số hoặc mảng { amount }); thiếu tính là 0 */
+const partsOfFare = (price: FareLike['price']): FarePriceParts => {
+    const taxes = price?.taxes;
+    return {
+        base: round2(price?.base ?? 0),
+        taxes: round2(Array.isArray(taxes) ? taxes.reduce((s, t) => s + (t?.amount ?? 0), 0) : (taxes ?? 0)),
+        serviceFee: round2(price?.serviceFee ?? 0),
+        commission: round2(price?.commission ?? 0),
+        discount: round2(price?.discount ?? 0),
+    };
+};
+
+/** Cộng thành phần hai fare cùng travelerId (nhiều flightInfo / nhiều booking) */
+const addParts = (a: FarePriceParts | undefined, b: FarePriceParts | undefined): FarePriceParts | undefined => {
+    if (!a || !b) return a ?? b;
+    return {
+        base: round2(a.base + b.base),
+        taxes: round2(a.taxes + b.taxes),
+        serviceFee: round2(a.serviceFee + b.serviceFee),
+        commission: round2(a.commission + b.commission),
+        discount: round2(a.discount + b.discount),
+    };
+};
+
+/** travelerId → fare; một travelerId ở nhiều flightInfo thì cộng total và thành phần, giữ type đầu tiên */
 const faresOf = (fares: FareLike[]): Record<string, FareSnapshot> => {
     const result: Record<string, FareSnapshot> = {};
     for (const f of fares) {
@@ -47,6 +78,7 @@ const faresOf = (fares: FareLike[]): Record<string, FareSnapshot> => {
         result[id] = {
             type: prev?.type ?? type,
             total: round2((prev?.total ?? 0) + (f.price?.total ?? 0)),
+            parts: addParts(prev?.parts, partsOfFare(f.price)),
         };
     }
     return result;
@@ -71,30 +103,45 @@ export function snapshotOfFareOption(fareOption: FareOptionLike): PriceSnapshot 
 export function snapshotOfFlightInfos(infos: FlightInfoLike | FlightInfoLike[] | null | undefined): PriceSnapshot {
     const list = toArray(infos);
     const total = round2(list.reduce((s, i) => s + (i.totalPrice ?? 0), 0));
-    const addOnTotal = round2(
-        list.reduce((s, i) => s + sumTotals(toArray(i.seats)) + sumTotals(toArray(i.ancillaries)), 0),
-    );
+    const seatTotal = round2(list.reduce((s, i) => s + sumTotals(toArray(i.seats)), 0));
+    const ancillaryTotal = round2(list.reduce((s, i) => s + sumTotals(toArray(i.ancillaries)), 0));
+    const addOnTotal = round2(seatTotal + ancillaryTotal);
     return {
         fares: faresOf(list.flatMap((i) => i.fares ?? [])),
+        totalPrice: total,
         fareTotal: round2(total - addOnTotal),
+        seatTotal,
+        ancillaryTotal,
         addOnTotal,
         currency: commonCurrency(list.map((i) => i.currency)),
     };
 }
 
-/** Gộp nhiều snapshot (so cả lượt): cộng giá; addOnTotal undefined nếu mọi phần tử undefined */
+/** Cộng các giá có giá trị; mọi phần tử undefined thì undefined */
+const sumDefined = (values: (number | undefined)[]): number | undefined => {
+    const list = values.filter((v): v is number => v !== undefined);
+    return list.length > 0 ? round2(list.reduce((s, v) => s + v, 0)) : undefined;
+};
+
+/** Gộp nhiều snapshot (so cả lượt): cộng giá; totalPrice / addOnTotal undefined nếu mọi phần tử undefined */
 export function mergeSnapshots(list: PriceSnapshot[]): PriceSnapshot {
     const fares: Record<string, FareSnapshot> = {};
     for (const s of list) {
         for (const [id, f] of Object.entries(s.fares)) {
-            fares[id] = { type: fares[id]?.type ?? f.type, total: round2((fares[id]?.total ?? 0) + f.total) };
+            fares[id] = {
+                type: fares[id]?.type ?? f.type,
+                total: round2((fares[id]?.total ?? 0) + f.total),
+                parts: addParts(fares[id]?.parts, f.parts),
+            };
         }
     }
-    const addOns = list.map((s) => s.addOnTotal).filter((a): a is number => a !== undefined);
     return {
         fares,
+        totalPrice: sumDefined(list.map((s) => s.totalPrice)),
         fareTotal: round2(list.reduce((s, x) => s + x.fareTotal, 0)),
-        addOnTotal: addOns.length > 0 ? round2(addOns.reduce((s, a) => s + a, 0)) : undefined,
+        seatTotal: sumDefined(list.map((s) => s.seatTotal)),
+        ancillaryTotal: sumDefined(list.map((s) => s.ancillaryTotal)),
+        addOnTotal: sumDefined(list.map((s) => s.addOnTotal)),
         currency: commonCurrency(list.map((s) => s.currency)),
     };
 }

@@ -92,3 +92,11 @@ export const createFamily = (): Family => {
 };
 /** Chọn ngẫu nhiên một phần tử, dùng chung seed với tên hành khách (TEST_SEED) */
 export const pickRandom = <T>(list: readonly T[]): T => pick(list);
+
+/** Chọn ngẫu nhiên 1 đến tất cả phần tử, giữ thứ tự trong danh sách; danh sách rỗng thì trả rỗng */
+export const pickRandomSubset = <T>(list: readonly T[]): T[] => {
+    const free = list.map((_, i) => i);
+    const count = list.length === 0 ? 0 : 1 + Math.floor(rand() * list.length);
+    const picked = Array.from({ length: count }, () => free.splice(Math.floor(rand() * free.length), 1)[0]);
+    return picked.sort((a, b) => a - b).map((i) => list[i]);
+};

@@ -6,6 +6,7 @@ import type * as BC_MODELS from '../models/booking-cancel.model';
 import type { ApiRecorder } from '../core/api-recorder';
 import type { FlightContext } from '../core/flight-context';
 import type { RetrievedBooking } from './retrieve.step';
+import { bookingText } from '../utils/step-log.util';
 
 type ApiFeature<S, V> = { service: S; validator: V };
 
@@ -39,6 +40,7 @@ async function cancelStep(
         // Nhiều PNR: mỗi PNR một bước con ('7.1 Cancel booking ABC123'); một PNR: '7 cancel booking ABC123'
         await recorder.subStep(request.pnrNumber, retrieved.length, async () => {
             const res = await recorder.call(() => cancelApi.service.cancel(request));
+            if (res.data) recorder.addOutput(() => [bookingText(res.data)]);
 
             const data = cancelApi.validator.validateAll(res);
             cancelApi.validator.validateMatchesRequest(request, data);
@@ -63,6 +65,7 @@ async function retrieveAfterCancelStep(
         // Nhiều PNR: mỗi PNR một bước con ('8.1 Retrieve booking ABC123'); một PNR: '8 retrieve booking ABC123'
         await recorder.subStep(request.pnrNumber, retrieved.length, async () => {
             const res = await recorder.call(() => retrieveApi.service.retrieve(request));
+            if (res.data) recorder.addOutput(() => [bookingText(res.data)]);
 
             const data = retrieveApi.validator.validateAllCancelled(res);
             retrieveApi.validator.validateMatchesRequest(request, data);

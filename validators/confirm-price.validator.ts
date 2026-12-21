@@ -5,41 +5,40 @@ import { ConfirmPriceResponseSchema } from '../schemas/confirm-price.schema';
 import { BaseValidator } from './base.validator';
 import { FlightContext } from '../core/flight-context';
 import { ConfirmedQuotation } from '../models/confirm-price.model';
-import { fareComponentsOf, fareTotalOf, offerKeyOf, sumPrices, type TripCandidate } from '../utils/flight.utils';
+import {
+    expectedFlightsOf,
+    fareTotalMismatchMessage,
+    fareTotalOf,
+    flightKeysOf,
+    groupTripsByOffer,
+    same,
+    sumPrices,
+    takeMatch,
+    totalPriceMismatchMessage,
+    tripIndexesOf,
+    type TripCandidate,
+} from '../utils/flight.utils';
+import { snapshotOfOffer } from '../utils/offer.util';
 import { snapshotOfFlightInfos } from '../utils/price.util';
+import { snapshotOfAddOns } from '../utils/add-on.util';
+import { expectFlightListsMatch } from './flight-match.validator';
+import { expectOffersMatch } from './offer-match.validator';
 import { expectPriceListsMatch } from './price-match.validator';
-import { TravelerType } from '../models/enums';
+import { expectSeatListsMatch } from './seat-match.validator';
+import { CONFIRM_MISMATCH_WARN_PROVIDERS, TravelerType, type TripType } from '../models/enums';
 
 type Quotation = CP_MODELS.QuotationResponse;
+
+/** Mảng nhận cảnh báo khi mọi chuyến thuộc CONFIRM_MISMATCH_WARN_PROVIDERS; còn lại undefined (lệch là fail) */
+const warningsFor = (trips: TripCandidate[]): string[] | undefined =>
+    trips.length > 0 && trips.every((t) => CONFIRM_MISMATCH_WARN_PROVIDERS.includes(t.provider ?? '')) ? [] : undefined;
 
 const toArray = <T>(v: T | T[] | undefined | null): T[] =>
     v === undefined || v === null ? [] : Array.isArray(v) ? v : [v];
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
-/** So sánh id/số/chữ không phụ thuộc kiểu (4 và "4"), không phân biệt hoa thường, bỏ khoảng trắng */
-export const same = (a: unknown, b: unknown): boolean =>
-    a != null && b != null && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
-
-/**
- * Lấy một phần tử response khớp request và đánh dấu đã dùng.
- * Ưu tiên đúng itineraryId; nếu không có thì lấy itineraryId nhỏ nhất ≥ itineraryId của request,
- * vì response ConfirmPrice đánh số itinerary liên tục qua các chặng (chặng về "1" thành "2").
- */
-export const takeMatch = <T extends { itineraryId?: unknown }>(
-    candidates: T[],
-    used: Set<T>,
-    requestItineraryId: unknown,
-): T | undefined => {
-    const free = candidates.filter((c) => !used.has(c));
-    const picked =
-        free.find((c) => same(c.itineraryId, requestItineraryId)) ??
-        free
-            .filter((c) => Number(c.itineraryId) >= Number(requestItineraryId))
-            .sort((a, b) => Number(a.itineraryId) - Number(b.itineraryId))[0];
-    if (picked) used.add(picked);
-    return picked;
-};
+export { same, takeMatch };
 
 export class ConfirmPriceValidator extends BaseValidator<Quotation[]> {
     protected readonly name = 'ConfirmPriceValidator';
@@ -84,7 +83,7 @@ export class ConfirmPriceValidator extends BaseValidator<Quotation[]> {
             expect.soft(fares.length, `${tag}: fares is empty`).toBeGreaterThan(0);
 
             fares.forEach((f) => {
-                const ft = `${tag} Fare of traveler ${f.travelerId}`;
+                const ft = `${tag} fares.travelerId (${f.travelerId})`;
                 expect.soft(f.travelerId?.trim(), `${ft}: missing travelerId`).toBeTruthy();
                 // Em bé có thể được miễn phí (price.total = 0): không kiểm > 0
                 if (String(f.travelerType) !== TravelerType.INFANT) {
@@ -97,7 +96,7 @@ export class ConfirmPriceValidator extends BaseValidator<Quotation[]> {
                 expect
                     .soft(
                         round2(f.price?.total ?? 0),
-                        `${ft}: price.total differs from base + taxes + serviceFee - commission - discount (${fareTotalOf(f.price)}; ${fareComponentsOf(f.price)})`,
+                        fareTotalMismatchMessage(ft, f.price, false),
                     )
                     .toBeCloseTo(fareTotalOf(f.price), 2);
             });
@@ -111,10 +110,10 @@ export class ConfirmPriceValidator extends BaseValidator<Quotation[]> {
             );
 
             // totalPrice = Σ fares.total + ghế + dịch vụ (phí, hoa hồng, giảm giá đã nằm trong fares.total)
-            const expectedTotal = round2(sumPrices(fares) + sumPrices(seats) + sumPrices(ancillaries));
+            const parts = { fares: sumPrices(fares), seats: sumPrices(seats), ancillaries: sumPrices(ancillaries) };
             expect
-                .soft(info.totalPrice ?? 0, `${tag}: totalPrice differs from fares + seats + ancillaries (${expectedTotal})`)
-                .toBeCloseTo(expectedTotal, 2);
+                .soft(info.totalPrice ?? 0, totalPriceMismatchMessage(tag, info.totalPrice ?? 0, parts, false))
+                .toBeCloseTo(round2(parts.fares + parts.seats + parts.ancillaries), 2);
         });
     }
 
@@ -122,7 +121,7 @@ export class ConfirmPriceValidator extends BaseValidator<Quotation[]> {
     // TẦNG 5: ĐỐI CHIẾU VỚI REQUEST + LƯU BIẾN CHO API SAU
     // =====================================================================
 
-    /** Hành khách, ghế và dịch vụ trong response phải khớp với những gì đã gửi trong request */
+    /** Hành khách và dịch vụ trong response phải khớp với những gì đã gửi trong request (ghế: validateSeatsMatchRequest) */
     validateMatchesRequest(request: CP_MODELS.ConfirmPriceRequest, quotes: Quotation[]): void {
         const infos = quotes.map((q) => q.flightInfo).filter((i): i is CP_MODELS.FlightInfo => !!i);
         const fares = infos.flatMap((i) => i.fares ?? []);
@@ -146,7 +145,7 @@ export class ConfirmPriceValidator extends BaseValidator<Quotation[]> {
                 .toBe(true);
         });
 
-        // --- Ghế và dịch vụ đã chọn ---
+        // --- Dịch vụ đã chọn ---
         // Mỗi flightOfferRequest đối chiếu với quote cùng vị trí, để chặng đi và chặng về không lẫn nhau
         // (hai chặng có thể trùng traveler, itinerary và segment). Nếu số quote khác số request thì gộp hết.
         const pairByIndex = quotes.length === request.flightOfferRequests.length;
@@ -155,35 +154,11 @@ export class ConfirmPriceValidator extends BaseValidator<Quotation[]> {
                 .map((q) => q.flightInfo)
                 .filter((i): i is CP_MODELS.FlightInfo => !!i);
 
-        const usedSeats = new Set<NonNullable<CP_MODELS.FlightInfo['seats']>[number]>();
         const usedAncillaries = new Set<NonNullable<CP_MODELS.FlightInfo['ancillaries']>[number]>();
 
         request.flightOfferRequests.forEach((fo, index) => {
             const offerInfos = infosOf(index);
-            const seats = offerInfos.flatMap((i) => i.seats ?? []);
             const ancillaries = offerInfos.flatMap((i) => i.ancillaries ?? []);
-
-            (fo.seatOfferRequests ?? []).forEach((req) => {
-                const candidates = seats.filter(
-                    (s) =>
-                        same(s.travelerId, req.travelerId) &&
-                        same(s.segmentId, req.segmentId) &&
-                        same(s.rowNumber, req.rowNumber) &&
-                        same(s.columnId, req.columnId),
-                );
-                const found = takeMatch(candidates, usedSeats, req.itineraryId);
-                const actual =
-                    seats
-                        .filter((s) => same(s.travelerId, req.travelerId))
-                        .map((s) => `${s.rowNumber}${s.columnId} (${s.itineraryId}-${s.segmentId})`)
-                        .join(', ') || 'no seats';
-                expect
-                    .soft(
-                        found,
-                        `Trip ${index + 1}: seat ${req.rowNumber}${req.columnId} (traveler ${req.travelerId}, segment ${req.itineraryId}-${req.segmentId}) not found in response. Seats of this traveler in response: ${actual}`,
-                    )
-                    .toBeDefined();
-            });
 
             // Request chỉ có id, response không trả lại id nên đối chiếu theo category + traveler (+ itinerary)
             (fo.ancillaryOfferRequests ?? []).forEach((req) => {
@@ -202,27 +177,89 @@ export class ConfirmPriceValidator extends BaseValidator<Quotation[]> {
     }
 
     /**
+     * Ghế trong response đúng ghế đã chọn: đủ, không thừa, `name` khớp hàng + cột.
+     * Số quotation = số flightOfferRequest thì so theo vị trí; khác thì so cả lượt.
+     */
+    validateSeatsMatchRequest(request: CP_MODELS.ConfirmPriceRequest, quotes: Quotation[]): void {
+        expectSeatListsMatch(
+            'confirm',
+            quotes.map((q, i) => ({ tag: `Quotation ${i + 1}`, seats: q.flightInfo?.seats ?? [] })),
+            request.flightOfferRequests.map((fo) => fo.seatOfferRequests ?? []),
+            'All quotations',
+        );
+    }
+
+    /**
      * Giá không đổi so với Search (specs/price-match.md mục 4.2): mỗi quotation so với fareOption đã chọn
      * của offer tương ứng. `trips`: chuyến đã chọn theo thứ tự gửi Confirm price; offer gộp nhiều chặng gộp
      * thành một (giống buildConfirmPriceRequest). Số quotation khác số offer thì so cả lượt.
+     * Trả về cảnh báo: lệch giá với Search chỉ cảnh báo, không đánh fail (mọi hãng / provider).
      */
-    validatePricesMatchSearch(trips: TripCandidate[], quotes: Quotation[]): void {
-        const offers: { key: string; tripIndexes: number[]; price: TripCandidate['price'] }[] = [];
-        for (const trip of trips) {
-            const key = offerKeyOf(trip);
-            const existing = offers.find((o) => o.key === key);
-            if (existing) existing.tripIndexes.push(trip.tripIndex);
-            else offers.push({ key, tripIndexes: [trip.tripIndex], price: trip.price });
-        }
-        const tripsOf = (i: number): string => offers[i]?.tripIndexes.join('+') ?? '-';
+    validatePricesMatchSearch(trips: TripCandidate[], quotes: Quotation[]): string[] {
+        const offers = groupTripsByOffer(trips);
+        const warnings: string[] = [];
+        const tripsOf = (i: number): string => tripIndexesOf(offers[i]);
 
         expectPriceListsMatch(
-            'confirm',
             quotes.map((q, i) => ({ tag: `Quotation ${i + 1} (trip ${tripsOf(i)})`, price: snapshotOfFlightInfos(q.flightInfo) })),
             'search',
-            offers.map((o, i) => ({ tag: `trip ${tripsOf(i)}`, price: o.price })),
+            offers.map((o, i) => ({ tag: `trip ${tripsOf(i)}`, price: o[0].price })),
+            'All quotations',
+            { warnings },
+        );
+        return warnings;
+    }
+
+    /**
+     * Chuyến bay không đổi so với Search: itinerary của mỗi quotation phải đúng các chặng đã chọn của offer tương ứng,
+     * không thiếu, không thừa. So bằng khoá chuyến (số hiệu + giờ đi của từng segment), không so itinerary id
+     * vì Confirm price đánh số lại. `trips` như validatePricesMatchSearch; số quotation khác số offer thì so cả lượt.
+     */
+    validateItinerariesMatchSearch(trips: TripCandidate[], quotes: Quotation[]): void {
+        const offers = groupTripsByOffer(trips);
+        expectFlightListsMatch(
+            quotes.map((q, i) => ({ tag: `Quotation ${i + 1} (trip ${tripIndexesOf(offers[i])})`, keys: flightKeysOf(q.flightInfo) })),
+            'search',
+            offers.map(expectedFlightsOf),
             'All quotations',
         );
+    }
+
+    /**
+     * Thông tin offer (ngoài giá) không đổi so với Search: hãng xuất vé, isNdc, chi tiết từng segment, hạng vé và
+     * hành lý ký gửi miễn cước của từng hành khách. `trips` như validatePricesMatchSearch; số quotation khác số offer
+     * (RT / MC cùng hãng gộp thành một quotation) thì so cả lượt.
+     * Trả về cảnh báo: provider thuộc CONFIRM_MISMATCH_WARN_PROVIDERS thì lệch hãng khai thác, hành lý ký gửi không đánh fail.
+     */
+    validateOffersMatchSearch(trips: TripCandidate[], quotes: Quotation[]): string[] {
+        const offers = groupTripsByOffer(trips);
+        const warnings = warningsFor(trips);
+        const expected = offers.map(([first]) => snapshotOfOffer(first.offer, first.fareOption?.fares));
+        const actual = quotes.map((q) => snapshotOfOffer(q.flightInfo ?? {}, q.flightInfo?.fares));
+
+        if (actual.length === expected.length) {
+            actual.forEach((a, i) =>
+                expectOffersMatch(`Quotation ${i + 1} (trip ${tripIndexesOf(offers[i])})`, [a], 'search', [expected[i]], warnings),
+            );
+            return warnings ?? [];
+        }
+        expectOffersMatch('All quotations', actual, 'search', expected, warnings);
+        return warnings ?? [];
+    }
+
+    /**
+     * tripType của mọi quotation bằng tripType đã gửi ở request Search (response Search không trả tripType).
+     * Khứ hồi khác hãng (`multiProvider`, Search gửi RETURN) tách thành 2 PNR, mỗi quotation một chiều nên là ONE_WAY.
+     */
+    validateTripTypeMatchSearch(tripType: TripType, quotes: Quotation[], multiProvider = false): void {
+        const expected: TripType = multiProvider && tripType === 'RETURN' ? 'ONE_WAY' : tripType;
+        const source = expected === tripType ? 'search request' : 'multi provider split';
+        quotes.forEach((q, i) => {
+            const actual = q.flightInfo?.tripType;
+            expect
+                .soft(actual, `Quotation ${i + 1} tripType: (${actual ?? '-'}) != ${source} (${expected})`)
+                .toBe(expected);
+        });
     }
 
     /** Booking bị tách PNR thì giá có thể cao hơn, dùng khi test cần giữ nguyên một PNR */
@@ -246,6 +283,7 @@ export class ConfirmPriceValidator extends BaseValidator<Quotation[]> {
                 sessionKey: q.sessionKey,
                 totalPrice: total!,
                 price: snapshotOfFlightInfos(q.flightInfo),
+                addOns: snapshotOfAddOns(q.flightInfo),
                 currency: q.flightInfo?.currency,
             };
         });

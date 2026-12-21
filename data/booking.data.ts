@@ -1,14 +1,19 @@
 import {
     AncillaryCategory,
+    FULL_REFUND_PROVIDERS,
+    FULL_VOID_AIRLINES,
     Gender,
     INFANT_SEAT_AIRLINES,
     INFANT_SEAT_TYPE,
+    ITINERARY_EXCHANGE_AIRLINES,
     NameTitle,
     TravelerType,
+    type ExchangeScope,
     type SeatType,
 } from '../models/enums';
 import { withIds } from '../utils/data/test-data.util';
 import type { ExpectedResponse } from '../core/types';
+import type { IsOldPnr } from '../models/rebook.model';
 import { futureDate, validateError } from './flight-search.data';
 import { createFamily, pickRandom, type Family } from './random-name.data';
 
@@ -74,6 +79,64 @@ export interface AncillaryOfferData {
     tripIndex?: number;
 }
 
+/** Điểm đi / đến của một chặng; ngày bay vẫn theo tuyến mặc định của loại booking */
+export interface RoutePoint {
+    originLocationCode: string;
+    destinationLocationCode: string;
+}
+
+/** Hạng của chuyến mới chọn ở bước 7 của exchange flow, so với hạng đã đặt */
+export type NewFareClass = 'notLower' | 'higher' | 'lower';
+
+/** Tuỳ chọn riêng của một case exchange flow. Bỏ trống = đổi đúng phạm vi hãng hỗ trợ, hạng mới >= hạng cũ */
+export interface ExchangeOptions {
+    /** Ép phạm vi đổi vé gửi lên (negative: sai với phạm vi hãng hỗ trợ) */
+    scope?: ExchangeScope;
+    /** Chỉ đặt chuyến nối: booking 1 segment thì đổi segment hay đổi itinerary là như nhau */
+    connectingOnly?: boolean;
+    /** Chỉ đặt hạng không được đổi (EXCHANGE_FARE_CLASSES, upgradeAllowed = false); bước 7 không lọc hạng */
+    blockedClassOnly?: boolean;
+    /** Hạng của chuyến mới ở bước 7, mặc định 'notLower'. 'higher' / 'lower': không có chuyến phù hợp thì skip */
+    newFareClass?: NewFareClass;
+    /**
+     * Negative: lỗi kỳ vọng ở Exchange pricing (blockedClassOnly thì nhận cả lỗi ở Flight search by PNR).
+     * Flow dừng sau lỗi, không đổi vé thật
+     */
+    expectedError?: ExpectedResponse;
+}
+
+/**
+ * Vé cần hoàn / void trong refund flow và void flow: ALL = mọi vé FLIGHT của booking,
+ * PARTIAL = chỉ vé của các hành khách trong travelerIds (id của scenario.travelers), vé của khách khác giữ nguyên
+ */
+export type TicketSelection = { scope: 'ALL' } | { scope: 'PARTIAL'; travelerIds: string[] };
+
+/** Cách void vé của void flow */
+export interface VoidOptions {
+    selection: TicketSelection;
+    /** true: huỷ luôn PNR sau khi void */
+    cancelPnr: boolean;
+}
+
+/** Hành khách cần tách ra PNR mới trong divide flow */
+export interface DivideOptions {
+    /** Id của scenario.travelers gửi lên; người lớn có em bé chỉ gửi id người lớn, em bé tự đi theo */
+    travelerIds: string[];
+    /**
+     * Negative case (tách riêng em bé): API phải báo lỗi (4xx, result Failed), booking giữ nguyên.
+     * Chưa biết mã lỗi nên không kiểm error.code (specs/flows/divide.md Q8)
+     */
+    expectFailure?: boolean;
+}
+
+/** Cách đặt lại booking của rebook flow */
+export interface RebookOptions {
+    /** Booking gốc xuất vé luôn (TICKETED) hay giữ chỗ (HOLD) */
+    issueTicket: boolean;
+    /** isOldPnr gửi lên Rebook pricing / Rebook; hiện chỉ test "false" (specs/flows/rebook.md mục 1) */
+    isOldPnr: IsOldPnr;
+}
+
 export interface BookingScenario {
     /** OW_01, RT_02... do withIds gán ở cuối, dùng để tra log */
     id: string;
@@ -82,8 +145,14 @@ export interface BookingScenario {
     adult: number;
     child: number;
     infant: number;
-    /** Mã hãng bay dùng cho request Search */
+    /** Mã hãng bay dùng cho request Search. Case provider GDS dùng mã nhóm 'INTL', không phải hãng của offer trả về */
     airlines: string[];
+    /** Chỉ chọn offer của provider này (offer.provider), ví dụ '1G', không lọc theo hãng. Bỏ trống = lọc theo airlines */
+    provider?: string;
+    /** Chỉ chọn offer có isNdc bằng giá trị này, đi kèm `provider`. Bỏ trống = không lọc */
+    isNdc?: boolean;
+    /** Tuyến bay riêng, phần tử i ứng với chặng i + 1. Bỏ trống = tuyến mặc định theo loại booking */
+    route?: RoutePoint[];
     expectedStatus: number;
     /** Lỗi kỳ vọng ở bước Search. Có giá trị thì flow kiểm lỗi rồi dừng ngay sau Search */
     expectedResponse?: ExpectedResponse;
@@ -93,6 +162,20 @@ export interface BookingScenario {
     /** Dịch vụ phụ trợ (hành lý, suất ăn...) muốn mua */
     ancillaryOfferRequests?: AncillaryOfferData[];
     bookingType?: BookingType;
+    /** Tuỳ chọn của exchange flow (hạng vé, chuyến nối, negative). Booking vẫn tạo bình thường nên expectedStatus = 200 */
+    exchangeOptions?: ExchangeOptions;
+    /** Chỉ dùng cho refund flow. Bỏ trống = chọn ngẫu nhiên 1 hoặc nhiều vé */
+    refundSelection?: TicketSelection;
+    /** Negative case của refund flow: lỗi kỳ vọng ở Refund pricing, flow dừng sau bước này. Booking vẫn tạo bình thường */
+    refundExpectedPricingError?: ExpectedResponse;
+    /** Chỉ dùng cho void flow: vé cần void và có huỷ luôn PNR không */
+    voidOptions?: VoidOptions;
+    /** Negative case của void flow: lỗi kỳ vọng ở Void ticket, booking phải giữ nguyên. Booking vẫn tạo bình thường */
+    voidExpectedError?: ExpectedResponse;
+    /** Chỉ dùng cho divide flow: hành khách cần tách ra PNR mới */
+    divideOptions?: DivideOptions;
+    /** Chỉ dùng cho rebook flow: trạng thái booking gốc và isOldPnr */
+    rebookOptions?: RebookOptions;
     /** Ví dụ ['@smoke', '@RT', '@VJ'], dùng cho --grep và option tag của test */
     tags?: string[];
     /** Có giá trị thì spec khai báo test.skip, report hiện Skipped kèm lý do (tiếng Anh). Xoá để mở lại case */
@@ -223,6 +306,14 @@ const TRAVELER_COMBOS = {
         travelers: () => {
             const family = createFamily();
             return [makePrimaryAdult(family)];
+        },
+    },
+    twoAdults: {
+        name: '2 adt',
+        adult: 2, child: 0, infant: 0,
+        travelers: () => {
+            const family = createFamily();
+            return [makePrimaryAdult(family), makeSecondAdult(family)];
         },
     },
     adultChild: {
@@ -478,14 +569,17 @@ const withMealSupport = (scenario: BookingScenarioDraft): BookingScenarioDraft =
         .filter((offer) => offer.category === 'MEAL')
         .map((offer) => airlineOfTrip(scenario.airlines, offer.tripIndex))
         .filter((airline) => !MEAL_AIRLINES.includes(airline));
-    return unsupported.length ? { ...scenario, skipReason: noMealReason(unsupported) } : scenario;
+    // Case provider (1G): lý do ghi mã provider, không ghi mã nhóm 'INTL'
+    return unsupported.length
+        ? { ...scenario, skipReason: noMealReason(scenario.provider ? [scenario.provider] : unsupported) }
+        : scenario;
 };
 
 /** Multi city: các hãng trả cả hành trình trong 1 offer, ConfirmPrice chỉ có 1 flightOfferRequest */
-const SINGLE_OFFER_MC_AIRLINES = ['9G'];
+const SINGLE_OFFER_MC_AIRLINES = ['9G', 'INTL'];
 
 /** Multi city: số chặng đầu được search theo hãng. Hãng không khai báo thì lấy hết */
-export const MC_LEG_COUNT_BY_AIRLINE: Record<string, number> = { '9G': 2 };
+export const MC_LEG_COUNT_BY_AIRLINE: Record<string, number> = { '9G': 2, INTL: 2 };
 
 const isSingleOfferMultiCity = (bookingType: BookingType | undefined, airlines: string[]): boolean =>
     bookingType === 'MC' && airlines.every((airline) => SINGLE_OFFER_MC_AIRLINES.includes(airline));
@@ -692,9 +786,9 @@ const buildRoundTripAddOnScenarios = (airlines: string[]): BookingScenarioDraft[
         make(oneAdult, '1 adt (1 meal[x1] - return)', ancillaries(buildMealOffers('1', 'R', 1, 1))),
         make(oneAdult, '1 adt (1 meal[x2] - return)', ancillaries(buildMealOffers('1', 'R', 1, 2))),
         make(oneAdult, '1 adt (2 meal[x1] - return)', ancillaries(buildMealOffers('1', 'R', 2, 1))),
-        make(oneAdult, '1 adt (1 meal[x1] - departure, 1 meal[x1] - return)',
+        make(oneAdult, '1 adt (1 meal[x1] - departure + 1 meal[x1] - return)',
             ancillaries(buildMealOffers('1', 'D', 1, 1), buildMealOffers('1', 'R', 1, 1))),
-        make(oneAdult, '1 adt (1 meal[x2] - departure, 1 meal[x1] - return)',
+        make(oneAdult, '1 adt (1 meal[x2] - departure + 1 meal[x1] - return)',
             ancillaries(buildMealOffers('1', 'D', 1, 2), buildMealOffers('1', 'R', 1, 1))),
         make(adultChild, '1 adt (1 meal[x2] - departure) + 1 chd (1 meal[x2] - departure)',
             ancillaries(buildMealOffers('1', 'D', 1, 2), buildMealOffers('2', 'D', 1, 2))),
@@ -799,8 +893,31 @@ const withBookingTags = (scenario: BookingScenarioDraft, bookingType: BookingTyp
     ...collapseTripIndex(scenario, bookingType),
     bookingType,
     name: scenario.name,
-    tags: [isSmoke ? '@smoke' : '@regression', `@${bookingType}`, `@${scenario.airlines[0]}`],
+    tags: [isSmoke ? '@smoke' : '@regression', `@${bookingType}`, `@${scenario.provider ?? scenario.airlines[0]}`],
 });
+
+/**
+ * Case booking flow của provider GDS (1G): cùng combo và add-on với các hãng, khác tên, tag, tiêu chí chọn offer và tuyến bay.
+ * Offer 1G gồm cả hành trình nên multi city dùng combo / add-on của nhóm offer gộp (2 chặng).
+ */
+const providerScenarios = (bookingType: AfterBookingType, source: ProviderSource): BookingScenarioDraft[] => {
+    const airlines = [source.airline];
+    const combos = bookingType === 'OW' ? OW_COMBOS : bookingType === 'RT' ? RT_COMBOS : MC_9G_COMBOS;
+    const buildAddOns =
+        bookingType === 'OW' ? buildAddOnScenarios
+            : bookingType === 'RT' ? buildRoundTripAddOnScenarios
+                : buildMultiCity9GAddOnScenarios;
+    const ofProvider = (scenario: BookingScenarioDraft) => withProvider(scenario, source, bookingType);
+
+    return [
+        ...combos.map((combo) =>
+            withBookingTags(ofProvider(buildScenario(airlines, combo)), bookingType, combo === SMOKE_COMBO[bookingType]),
+        ),
+        ...buildAddOns(airlines).map((scenario) =>
+            withBookingTags(withMealSupport(ofProvider(scenario)), bookingType, false),
+        ),
+    ];
+};
 
 export const scenariosByBookingType = (bookingType: BookingType): BookingScenario[] => {
     const combos = bookingType === 'OW' ? OW_COMBOS : RT_COMBOS;
@@ -828,25 +945,49 @@ export const scenariosByBookingType = (bookingType: BookingType): BookingScenari
     });
 
     // id dạng OW_01, OW_02... / RT_01... / MP_RT_01... / MC_01...
-    return withIds<BookingScenario>(bookingType, drafts);
+    // Provider (1G, FlyOne) xếp sau các hãng để id cũ không đổi. MP_RT không có: mỗi chặng một hãng, còn offer của provider gồm cả hành trình
+    const providerDrafts = bookingType === 'MP_RT'
+        ? []
+        : BOOKING_PROVIDERS.flatMap((source) => providerScenarios(bookingType, source));
+    return withIds<BookingScenario>(bookingType, [...drafts, ...providerDrafts]);
 };
 
 /* ------------------------------------------------------------------ */
-/* Flow sau khi tạo booking: ticket (xuất vé), cancel (huỷ)           */
-/* Hai flow dùng chung một bộ luồng, khác tiền tố id và tag            */
+/* Flow sau khi tạo booking: ticket (xuất vé), cancel (huỷ), exchange (đổi vé), refund (hoàn vé), void (void vé), divide (tách PNR) */
+/* Các flow dùng chung một bộ luồng, khác tiền tố id và tag            */
 /* ------------------------------------------------------------------ */
 
-/** Loại booking chạy ticket / cancel flow (không có multi provider) */
+/** Loại booking chạy ticket / cancel / exchange / refund / void flow (không có multi provider) */
 export type AfterBookingType = Extract<BookingType, 'OW' | 'RT' | 'MC'>;
 
 /** Các luồng: booking thường, có hành lý, có suất ăn, có ghế */
 type AfterBookingAddOn = 'none' | 'baggage' | 'meal' | 'seat';
 const AFTER_BOOKING_ADD_ONS: AfterBookingAddOn[] = ['none', 'baggage', 'meal', 'seat'];
 
-const AFTER_BOOKING_TITLE: Record<AfterBookingType, string> = {
-    OW: 'One way booking',
-    RT: 'Round trip booking',
-    MC: 'Multi city booking',
+/** Nhãn add-on trong tên scenario (như booking flow) */
+const AFTER_BOOKING_ADD_ON_LABEL: Record<Exclude<AfterBookingAddOn, 'none'>, { single: string; perLeg: string }> = {
+    baggage: { single: 'bag', perLeg: 'bag' },
+    meal: { single: '1 meal x1', perLeg: '1 meal[x1]' },
+    seat: { single: 'seat', perLeg: 'seat' },
+};
+
+/**
+ * Tên theo tổ hợp khách như booking flow, add-on gắn cho khách 1, ví dụ "1 adt", "1 adt (bag)",
+ * "1 adt (bag - departure + bag - return)", "1 adt (seat - 1st flight + seat - 2nd flight)"
+ */
+const comboTitleOf = (combo: TravelerCombo, addOn: AfterBookingAddOn, legs: Leg[]): string => {
+    if (addOn === 'none') return combo.name;
+    const { single, perLeg } = AFTER_BOOKING_ADD_ON_LABEL[addOn];
+    const label = legs.length === 1
+        ? `(${single})`
+        : `(${legs.map((leg) => `${perLeg} - ${LEG_LABEL[leg].replace(/ leg$/, '')}`).join(' + ')})`;
+    // Khách 1 nằm ở đầu tên combo: "1 adt" → "1 adt (bag)"; "2 adt" → "1 adt (bag) + 1 adt" (chỉ khách 1 mua add-on)
+    const [first, ...rest] = combo.name.split(' + ');
+    const m = /^(\d+) (\w+)$/.exec(first);
+    const head = m && Number(m[1]) > 1
+        ? [`1 ${m[2]} ${label}`, `${Number(m[1]) - 1} ${m[2]}`]
+        : [`${first} ${label}`];
+    return [...head, ...rest].join(' + ');
 };
 
 /** Chặng có add-on: mọi chặng được search (9G multi city chỉ search 2 chặng) */
@@ -863,19 +1004,132 @@ const afterBookingLegsOf = (bookingType: AfterBookingType, airline: string): Leg
 const sellsMeal = (bookingType: AfterBookingType, airline: string): boolean =>
     bookingType === 'MC' ? !!MC_ADDON_PLAN[airline]?.meal : MEAL_AIRLINES.includes(airline);
 
+/** Provider GDS bán vé của nhiều hãng: mã `airlines` gửi lên Search và tuyến dùng để lấy được offer của provider đó */
+interface ProviderSource {
+    provider: string;
+    airline: string;
+    /** Chỉ chọn offer có isNdc bằng giá trị này. Bỏ trống = không lọc */
+    isNdc?: boolean;
+    routes: Record<AfterBookingType, RoutePoint[]>;
+}
+
 /**
- * Mỗi hãng × 4 luồng (thường, hành lý, suất ăn, ghế), 1 người lớn, add-on mua ở mọi chặng.
- * Tên dạng "VJ | One way booking have baggage". Id `<idPrefix>_<type>_<NN>`, tag `tag` + loại + hãng
- * (không có @smoke / @regression, để chạy booking không kéo theo flow này).
+ * 1G là provider, không phải mã hãng: request Search gửi airlines ['INTL'], rồi chọn offer có provider = '1G'
+ * (hãng bất kỳ). Chặng nội địa không có offer 1G nên dùng tuyến quốc tế. Offer 1G gồm cả hành trình (RT, MC 2 chặng).
+ */
+const PROVIDER_1G: ProviderSource = {
+    provider: '1G',
+    airline: 'INTL',
+    routes: {
+        OW: [{ originLocationCode: 'KUL', destinationLocationCode: 'SIN' }],
+        RT: [
+            { originLocationCode: 'KUL', destinationLocationCode: 'SIN' },
+            { originLocationCode: 'SIN', destinationLocationCode: 'KUL' },
+        ],
+        MC: [
+            { originLocationCode: 'SGN', destinationLocationCode: 'BKK' },
+            { originLocationCode: 'BKK', destinationLocationCode: 'HAN' },
+        ],
+    },
+};
+
+/**
+ * FlyOne: provider riêng, giống 1G (request Search gửi airlines ['INTL'], chọn offer có provider = 'FLYONE'),
+ * cùng tuyến với 1G. Không bán suất ăn nên case meal bị skip qua withMealSupport.
+ */
+const PROVIDER_FLYONE: ProviderSource = {
+    ...PROVIDER_1G,
+    provider: 'FLYONE',
+};
+
+/** Provider của booking flow, theo thứ tự id (thêm provider mới vào cuối để id cũ không đổi) */
+const BOOKING_PROVIDERS: ProviderSource[] = [PROVIDER_1G, PROVIDER_FLYONE];
+
+/** Thứ tự hãng của booking flow, chuẩn cho mọi flow: các hãng (SUPPORTED_AIRLINES) rồi provider (BOOKING_PROVIDERS) */
+const AIRLINE_ORDER: readonly string[] = [...SUPPORTED_AIRLINES, ...BOOKING_PROVIDERS.map((source) => source.provider)];
+
+/** Vị trí hãng / provider của scenario trong AIRLINE_ORDER; không có thì xếp cuối */
+const airlineRankOf = ({ provider, airlines }: BookingScenarioDraft): number => {
+    const index = AIRLINE_ORDER.indexOf(provider ?? airlines[0]);
+    return index < 0 ? AIRLINE_ORDER.length : index;
+};
+
+/** Scenario có mua ghế hoặc dịch vụ */
+const hasAddOnRequests = ({ seatOfferRequests, ancillaryOfferRequests }: BookingScenarioDraft): boolean =>
+    !!seatOfferRequests?.length || !!ancillaryOfferRequests?.length;
+
+/**
+ * Xếp scenario như booking flow: theo hãng (AIRLINE_ORDER); trong một hãng, case không add-on trước, có add-on sau,
+ * cùng nhóm thì giữ thứ tự khai báo. Gọi trước withIds, nên id đánh liên tục theo hãng
+ */
+const byAirlineOrder = <T extends BookingScenarioDraft>(drafts: T[]): T[] =>
+    drafts
+        .map((draft, index) => ({ draft, index }))
+        .sort((a, b) =>
+            airlineRankOf(a.draft) - airlineRankOf(b.draft)
+            || Number(hasAddOnRequests(a.draft)) - Number(hasAddOnRequests(b.draft))
+            || a.index - b.index)
+        .map(({ draft }) => draft);
+
+/** Gắn provider vào scenario: chọn offer theo provider, tuyến riêng, tên dùng mã provider thay mã nhóm 'INTL' */
+const withProvider = (
+    scenario: BookingScenarioDraft,
+    source: ProviderSource,
+    bookingType: AfterBookingType,
+): BookingScenarioDraft => ({
+    ...scenario,
+    name: scenario.name.replace(`${source.airline} | `, `${source.provider} | `),
+    provider: source.provider,
+    isNdc: source.isNdc,
+    route: source.routes[bookingType],
+});
+
+/**
+ * Mỗi hãng × 4 luồng (thường, hành lý, suất ăn, ghế), mặc định 1 người lớn, add-on mua cho khách 1 ở mọi chặng.
+ * Tên theo tổ hợp khách như booking flow, ví dụ "VJ | 1 adt (bag)" (comboTitleOf). Id `<idPrefix>_<type>_<NN>`,
+ * tag `tag` + loại + hãng (không có @smoke / @regression, để chạy booking không kéo theo flow này).
+ * `providers`: thêm 4 luồng cho mỗi provider GDS; tên và tag dùng mã provider
+ * thay cho mã hãng, ví dụ "1G | 1 adt", @1G.
+ * `supportedAirlines`, `combo`: hãng và tổ hợp hành khách của flow, mặc định mọi hãng, 1 người lớn.
+ * `addOns`: các luồng cần chạy, mặc định đủ 4 luồng. Luồng suất ăn bị bỏ khi không hãng / provider nào của flow
+ * bán suất ăn ở loại booking này (hãng khác trong cùng flow vẫn giữ luồng, trạng thái Skipped).
+ * `extras`: case riêng của từng flow.
+ * Mọi scenario (kể cả extras) xếp theo hãng như booking flow (byAirlineOrder) rồi mới gán id.
  */
 const afterBookingScenarios = (
     bookingType: AfterBookingType,
-    { idPrefix, tag }: { idPrefix: string; tag: string },
-): BookingScenario[] => {
-    const drafts = SUPPORTED_AIRLINES.flatMap((airline) => {
-        const airlines = AIRLINES_BY_BOOKING_TYPE[bookingType](airline);
+    { idPrefix, extras = [], ...options }: AfterBookingOptions & {
+        idPrefix: string;
+        extras?: BookingScenarioDraft[];
+    },
+): BookingScenario[] =>
+    withIds<BookingScenario>(`${idPrefix}_${bookingType}`, byAirlineOrder([...afterBookingDrafts(bookingType, options), ...extras]));
+
+/** Tuỳ chọn dựng các luồng sau booking (xem afterBookingScenarios) */
+interface AfterBookingOptions {
+    tag: string;
+    supportedAirlines?: readonly string[];
+    combo?: TravelerCombo;
+    providers?: ProviderSource[];
+    addOns?: readonly AfterBookingAddOn[];
+}
+
+/** Các luồng của afterBookingScenarios, chưa gán id: flow tự ghép với case riêng khi cần thứ tự id khác */
+function afterBookingDrafts(
+    bookingType: AfterBookingType,
+    { tag, supportedAirlines = SUPPORTED_AIRLINES, combo = TRAVELER_COMBOS.oneAdult, providers = [], addOns = AFTER_BOOKING_ADD_ONS }: AfterBookingOptions,
+): BookingScenarioDraft[] {
+    const sources: { airline: string; source?: ProviderSource }[] = [
+        ...supportedAirlines.map((airline) => ({ airline })),
+        ...providers.map((source) => ({ airline: source.airline, source })),
+    ];
+    // Không hãng nào của flow bán suất ăn: bỏ hẳn luồng meal thay vì để toàn case Skipped
+    const anySellsMeal = sources.some(({ airline }) => sellsMeal(bookingType, airline));
+    const lanes = addOns.filter((addOn) => addOn !== 'meal' || anySellsMeal);
+    return sources.flatMap(({ airline, source }) => {
+        const airlines = source ? [airline] : AIRLINES_BY_BOOKING_TYPE[bookingType](airline);
         const legs = afterBookingLegsOf(bookingType, airline);
-        const base = () => buildScenario(airlines, TRAVELER_COMBOS.oneAdult);
+        const base = () => buildScenario(airlines, combo);
 
         const addOnsOf = (addOn: AfterBookingAddOn): Pick<BookingScenarioDraft, 'seatOfferRequests' | 'ancillaryOfferRequests'> => {
             switch (addOn) {
@@ -890,21 +1144,19 @@ const afterBookingScenarios = (
             }
         };
 
-        return AFTER_BOOKING_ADD_ONS.map((addOn): BookingScenarioDraft => {
-            const title = `${AFTER_BOOKING_TITLE[bookingType]}${addOn === 'none' ? '' : ` have ${addOn}`}`;
-            const scenario = withAddOns(base(), title, addOnsOf(addOn));
+        return lanes.map((addOn): BookingScenarioDraft => {
+            const draft = withAddOns(base(), comboTitleOf(combo, addOn, legs), addOnsOf(addOn));
+            const scenario = source ? withProvider(draft, source, bookingType) : draft;
             return {
                 ...collapseTripIndex(scenario, bookingType),
                 bookingType,
-                tags: [tag, `@${bookingType}`, `@${airline}`],
+                tags: [tag, `@${bookingType}`, `@${source?.provider ?? airline}`],
                 // Hãng không bán suất ăn: giữ luồng meal trong report nhưng skip
-                ...(addOn === 'meal' && !sellsMeal(bookingType, airline) && { skipReason: noMealReason([airline]) }),
+                ...(addOn === 'meal' && !sellsMeal(bookingType, airline) && { skipReason: noMealReason([source?.provider ?? airline]) }),
             };
         });
     });
-
-    return withIds<BookingScenario>(`${idPrefix}_${bookingType}`, drafts);
-};
+}
 
 /** Scenario ticket flow (tạo booking → retrieve → xuất vé): id TK_OW_01..., tag @ticket */
 export const ticketScenariosByBookingType = (bookingType: AfterBookingType): BookingScenario[] =>
@@ -913,3 +1165,329 @@ export const ticketScenariosByBookingType = (bookingType: AfterBookingType): Boo
 /** Scenario cancel flow (tạo booking → retrieve → huỷ): id CC_OW_01..., tag @cancel */
 export const cancelScenariosByBookingType = (bookingType: AfterBookingType): BookingScenario[] =>
     afterBookingScenarios(bookingType, { idPrefix: 'CC', tag: '@cancel' });
+
+/**
+ * Negative: hãng chỉ đổi cả itinerary (ITINERARY_EXCHANGE_AIRLINES) nhưng request chỉ chọn 1 segment của chuyến nối.
+ * Chỉ chạy OW: SGN-HAN của VJ có chuyến nối, và lỗi không phụ thuộc loại booking.
+ * TODO: tài liệu chưa có mã lỗi nên chỉ kiểm status 400, bổ sung `code` khi BA xác nhận.
+ */
+const exchangeSingleSegmentScenarios = (): BookingScenarioDraft[] =>
+    ITINERARY_EXCHANGE_AIRLINES.map((airline) => ({
+        ...buildScenario([airline], TRAVELER_COMBOS.oneAdult),
+        name: `${airline} | ${TRAVELER_COMBOS.oneAdult.name}, with connecting flight, exchange only 1 segment`,
+        bookingType: 'OW',
+        tags: ['@exchange', '@OW', `@${airline}`],
+        exchangeOptions: { scope: 'segment', connectingOnly: true, expectedError: { status: 400 } },
+    }));
+
+/** Hãng có rule hạng vé (EXCHANGE_FARE_CLASSES), chạy các case nâng / hạ hạng và hạng không được đổi */
+const FARE_CLASS_AIRLINES: readonly string[] = ['VN', '9G'];
+
+/**
+ * Lỗi kỳ vọng khi hạ hạng hoặc đổi vé hạng không được đổi.
+ * TODO: chưa có tài liệu / response thật (specs/flows/exchange.md Đ1.Q1), chỉ kiểm status 400 như case chọn riêng segment.
+ */
+const FARE_CLASS_EXCHANGE_ERROR: ExpectedResponse = { status: 400 };
+
+/** Một case exchange OW: booking thường (không add-on), chạy với từng hãng / provider trong `sources` */
+interface ExchangeCase {
+    title: string;
+    combo: TravelerCombo;
+    /** Mã hãng, hoặc provider GDS */
+    sources: readonly (string | ProviderSource)[];
+    options?: ExchangeOptions;
+}
+
+/** Case OW riêng của exchange (specs/flows/exchange.md mục 2.2); id theo hãng (byAirlineOrder), trong một hãng theo thứ tự mảng */
+const EXCHANGE_OW_CASES: ExchangeCase[] = [
+    {
+        title: 'exchange all travelers',
+        combo: TRAVELER_COMBOS.adultChildInfant,
+        sources: [...SUPPORTED_AIRLINES, PROVIDER_1G],
+    },
+    {
+        title: 'upgrade fare class',
+        combo: TRAVELER_COMBOS.oneAdult,
+        sources: FARE_CLASS_AIRLINES,
+        options: { newFareClass: 'higher' },
+    },
+    {
+        title: 'with connecting flight, exchange whole itinerary',
+        combo: TRAVELER_COMBOS.oneAdult,
+        sources: ITINERARY_EXCHANGE_AIRLINES,
+        options: { connectingOnly: true },
+    },
+    {
+        title: 'downgrade fare class not allowed',
+        combo: TRAVELER_COMBOS.oneAdult,
+        sources: FARE_CLASS_AIRLINES,
+        options: { newFareClass: 'lower', expectedError: FARE_CLASS_EXCHANGE_ERROR },
+    },
+    {
+        title: 'non-exchangeable fare class not allowed',
+        combo: TRAVELER_COMBOS.oneAdult,
+        sources: FARE_CLASS_AIRLINES,
+        options: { blockedClassOnly: true, expectedError: FARE_CLASS_EXCHANGE_ERROR },
+    },
+];
+
+/** Dựng scenario OW từ EXCHANGE_OW_CASES: mỗi case × mỗi hãng / provider của case */
+const exchangeCaseScenarios = (): BookingScenarioDraft[] =>
+    EXCHANGE_OW_CASES.flatMap(({ title, combo, sources, options }) =>
+        sources.map((entry): BookingScenarioDraft => {
+            const source = typeof entry === 'string' ? undefined : entry;
+            const airline = typeof entry === 'string' ? entry : entry.airline;
+            const draft = withAddOns(buildScenario([airline], combo), `${combo.name}, ${title}`, {});
+            return {
+                ...(source ? withProvider(draft, source, 'OW') : draft),
+                bookingType: 'OW',
+                tags: ['@exchange', '@OW', `@${source?.provider ?? airline}`],
+                exchangeOptions: options,
+            };
+        }),
+    );
+
+/**
+ * Scenario exchange flow (tạo booking xuất vé luôn → retrieve → đổi vé): id EX_OW_01..., tag @exchange.
+ * Có thêm provider 1G. OW có thêm negative chọn riêng segment, rồi các case của EXCHANGE_OW_CASES;
+ * mọi case xếp theo hãng như booking flow (byAirlineOrder).
+ */
+export const exchangeScenariosByBookingType = (bookingType: AfterBookingType): BookingScenario[] =>
+    afterBookingScenarios(bookingType, {
+        idPrefix: 'EX',
+        tag: '@exchange',
+        providers: [PROVIDER_1G],
+        extras: bookingType === 'OW' ? [...exchangeSingleSegmentScenarios(), ...exchangeCaseScenarios()] : [],
+    });
+
+/** Hãng chạy refund flow (thêm provider 1G ở refundScenariosByBookingType) */
+const REFUND_AIRLINES: readonly string[] = ['VN', '9G'];
+
+/** Provider 1G của refund flow: chỉ đặt offer NDC (isNdc = true), OW / RT bay SGN-SYD; MC giữ tuyến của PROVIDER_1G */
+const REFUND_PROVIDER_1G: ProviderSource = {
+    ...PROVIDER_1G,
+    isNdc: true,
+    routes: {
+        ...PROVIDER_1G.routes,
+        OW: [{ originLocationCode: 'SGN', destinationLocationCode: 'SYD' }],
+        RT: [
+            { originLocationCode: 'SGN', destinationLocationCode: 'SYD' },
+            { originLocationCode: 'SYD', destinationLocationCode: 'SGN' },
+        ],
+    },
+};
+
+/** Một case hoàn vé của refund flow OW: tổ hợp hành khách + vé cần hoàn */
+interface RefundSelectionCase {
+    combo: TravelerCombo;
+    title: string;
+    selection: TicketSelection;
+    /** Negative case: lỗi kỳ vọng ở Refund pricing */
+    expectedPricingError?: ExpectedResponse;
+}
+
+const FULL_REFUND_CASE: RefundSelectionCase = {
+    combo: TRAVELER_COMBOS.adultChildInfant, title: 'full refund', selection: { scope: 'ALL' },
+};
+
+/**
+ * Hoàn một phần. Chỉ case hoàn vé người lớn cần 2 người lớn: chọn người lớn 1,
+ * vì hoàn vé người lớn 2 (đi cùng em bé) sẽ để lại em bé không có người đi kèm.
+ */
+const PARTIAL_REFUND_CASES: RefundSelectionCase[] = [
+    { combo: TRAVELER_COMBOS.twoAdultsChildInfant, title: 'partial refund (1 adt + 1 chd)', selection: { scope: 'PARTIAL', travelerIds: ['1', '3'] } },
+    { combo: TRAVELER_COMBOS.adultChildInfant, title: 'partial refund (1 chd)', selection: { scope: 'PARTIAL', travelerIds: ['2'] } },
+];
+
+/**
+ * Negative: provider bắt buộc hoàn tất cả vé (FULL_REFUND_PROVIDERS) nhưng request chỉ chọn vé của 1 trẻ em.
+ * TODO: status 400 là giả định (chưa có tài liệu / response thật), bổ sung `code` khi có xác nhận.
+ */
+const PARTIAL_REFUND_NEGATIVE_CASE: RefundSelectionCase = {
+    combo: TRAVELER_COMBOS.adultChildInfant,
+    title: 'partial refund (1 chd) not supported',
+    selection: { scope: 'PARTIAL', travelerIds: ['2'] },
+    expectedPricingError: { status: 400 },
+};
+
+/** One way, booking thường: mỗi hãng / provider hoàn toàn bộ, rồi hoàn một phần (provider bắt buộc hoàn tất cả thì là negative case) */
+const refundSelectionScenarios = (): BookingScenarioDraft[] => {
+    const sources: { airline: string; source?: ProviderSource }[] = [
+        ...REFUND_AIRLINES.map((airline) => ({ airline })),
+        { airline: REFUND_PROVIDER_1G.airline, source: REFUND_PROVIDER_1G },
+    ];
+    return sources.flatMap(({ airline, source }) => {
+        const code = source?.provider ?? airline;
+        const partialCases = FULL_REFUND_PROVIDERS.includes(code) ? [PARTIAL_REFUND_NEGATIVE_CASE] : PARTIAL_REFUND_CASES;
+        return [FULL_REFUND_CASE, ...partialCases].map(({ combo, title, selection, expectedPricingError }): BookingScenarioDraft => {
+            const draft = withAddOns(buildScenario([airline], combo), `${combo.name}, ${title}`, {});
+            return {
+                ...(source ? withProvider(draft, source, 'OW') : draft),
+                bookingType: 'OW',
+                tags: ['@refund', '@OW', `@${code}`],
+                refundSelection: selection,
+                refundExpectedPricingError: expectedPricingError,
+            };
+        });
+    });
+};
+
+/**
+ * Scenario refund flow (tạo booking xuất vé luôn → retrieve → hoàn vé): id RF_OW_01..., tag @refund.
+ * OW: các luồng có add-on đặt 1 người lớn (1 vé FLIGHT nên luôn hoàn hết); luồng booking thường tách thành các case
+ * hoàn toàn bộ / một phần theo hành khách (refundSelectionScenarios). Xếp theo hãng như booking flow (byAirlineOrder).
+ * RT, MC: 2 người lớn, flow chọn ngẫu nhiên 1 hoặc nhiều vé (1G hoàn tất cả vé); chưa quyết định case cố định.
+ */
+export const refundScenariosByBookingType = (bookingType: AfterBookingType): BookingScenario[] =>
+    afterBookingScenarios(bookingType, {
+        idPrefix: 'RF',
+        tag: '@refund',
+        supportedAirlines: REFUND_AIRLINES,
+        combo: bookingType === 'OW' ? TRAVELER_COMBOS.oneAdult : TRAVELER_COMBOS.twoAdults,
+        providers: [REFUND_PROVIDER_1G],
+        ...(bookingType === 'OW' && {
+            addOns: AFTER_BOOKING_ADD_ONS.filter((addOn) => addOn !== 'none'),
+            extras: refundSelectionScenarios(),
+        }),
+    });
+
+/** Hãng chạy void flow (thêm provider 1G ở voidScenariosByBookingType) */
+const VOID_AIRLINES: readonly string[] = ['VN', '9G'];
+
+/** Void tất cả vé, không huỷ PNR */
+const VOID_ALL: VoidOptions = { selection: { scope: 'ALL' }, cancelPnr: false };
+
+/**
+ * Case void booking thường (không add-on), mặc định 1 adt + 1 chd + 1 inf.
+ * Void một phần cần 2 adt + 1 chd + 1 inf: chọn người lớn 1 và trẻ em (em bé đi cùng người lớn 2, không bị bỏ lại một mình).
+ */
+const VOID_CASES: { title: string; combo: TravelerCombo; options: VoidOptions }[] = [
+    { title: 'void all tickets', combo: TRAVELER_COMBOS.adultChildInfant, options: VOID_ALL },
+    {
+        title: 'void part of the tickets (1 adt + 1 chd)',
+        combo: TRAVELER_COMBOS.twoAdultsChildInfant,
+        options: { selection: { scope: 'PARTIAL', travelerIds: ['1', '3'] }, cancelPnr: false },
+    },
+    { title: 'void all tickets and cancel PNR', combo: TRAVELER_COMBOS.adultChildInfant, options: { selection: { scope: 'ALL' }, cancelPnr: true } },
+];
+
+/** Case void có add-on (void tất cả vé, booking 1 adt + 1 chd + 1 inf, add-on cho khách 1 ở mọi chặng) */
+const VOID_ADD_ONS: readonly AfterBookingAddOn[] = ['baggage', 'meal', 'seat'];
+
+/** Lỗi kỳ vọng khi void một phần với hãng chỉ cho void tất cả vé (FULL_VOID_AIRLINES, specs/flows/void.md mục 4.1) */
+const PARTIAL_VOID_ERROR: ExpectedResponse = { status: 406, code: 'FLIGHT_VOID_INDIVIDUAL_NOT_SUPPORTED' };
+
+/**
+ * Scenario void flow (tạo booking xuất vé luôn → retrieve → void vé): id VO_OW_01..., tag @void.
+ * Mỗi hãng / provider 1G (không lọc NDC) × VOID_CASES (booking không add-on), rồi
+ * mỗi hãng / provider × VOID_ADD_ONS; xếp theo hãng như booking flow (byAirlineOrder) (void tất cả vé; VN, 9G, 1G chưa bán suất ăn nên hiện chưa có case meal).
+ * Hãng thuộc FULL_VOID_AIRLINES: case void một phần là negative case.
+ */
+export const voidScenariosByBookingType = (bookingType: AfterBookingType): BookingScenario[] => {
+    const sources: { airline: string; source?: ProviderSource }[] = [
+        ...VOID_AIRLINES.map((airline) => ({ airline })),
+        { airline: PROVIDER_1G.airline, source: PROVIDER_1G },
+    ];
+    const drafts = sources.flatMap(({ airline, source }) =>
+        VOID_CASES.map(({ title, combo, options }): BookingScenarioDraft => {
+            const airlines = source ? [airline] : AIRLINES_BY_BOOKING_TYPE[bookingType](airline);
+            const code = source?.provider ?? airline;
+            const isUnsupported = options.selection.scope === 'PARTIAL' && FULL_VOID_AIRLINES.includes(code);
+            const draft = withAddOns(buildScenario(airlines, combo), `${combo.name}, ${title}`, {});
+            return {
+                ...(source ? withProvider(draft, source, bookingType) : draft),
+                bookingType,
+                tags: ['@void', `@${bookingType}`, `@${code}`],
+                voidOptions: options,
+                voidExpectedError: isUnsupported ? PARTIAL_VOID_ERROR : undefined,
+            };
+        }),
+    );
+    const addOnDrafts = afterBookingDrafts(bookingType, {
+        tag: '@void',
+        supportedAirlines: VOID_AIRLINES,
+        combo: TRAVELER_COMBOS.adultChildInfant,
+        providers: [PROVIDER_1G],
+        addOns: VOID_ADD_ONS,
+    }).map((scenario): BookingScenarioDraft => ({
+        ...scenario,
+        name: `${scenario.name}, void all tickets`,
+        voidOptions: VOID_ALL,
+    }));
+    return withIds<BookingScenario>(`VO_${bookingType}`, byAirlineOrder([...drafts, ...addOnDrafts]));
+};
+
+/** Hãng chạy divide flow (thêm provider 1G ở divideScenariosByBookingType) */
+const DIVIDE_AIRLINES: readonly string[] = ['VJ', 'VN', '9G'];
+
+/**
+ * Case tách PNR của booking 2 adt + 1 chd + 1 inf (id: 1, 2 ADULT, 3 CHILD, 4 INFANT; em bé đi cùng người lớn 2).
+ * Người lớn có em bé chỉ gửi id người lớn, em bé đi theo; tách riêng em bé là negative (specs/flows/divide.md mục 2)
+ */
+const DIVIDE_CASES: { title: string; options: DivideOptions }[] = [
+    { title: 'divide 1 adt', options: { travelerIds: ['1'] } },
+    { title: 'divide 1 adt + 1 chd', options: { travelerIds: ['1', '3'] } },
+    { title: 'divide 1 adt with inf', options: { travelerIds: ['2'] } },
+    { title: 'divide 1 inf only (negative)', options: { travelerIds: ['4'], expectFailure: true } },
+];
+
+/**
+ * Scenario divide flow (tạo booking xuất vé luôn → retrieve → tách hành khách ra PNR mới): id DV_OW_01..., tag @divide.
+ * Mỗi hãng / provider 1G (không lọc NDC) × DIVIDE_CASES, booking không add-on.
+ */
+export const divideScenariosByBookingType = (bookingType: AfterBookingType): BookingScenario[] => {
+    const combo = TRAVELER_COMBOS.twoAdultsChildInfant;
+    const sources: { airline: string; source?: ProviderSource }[] = [
+        ...DIVIDE_AIRLINES.map((airline) => ({ airline })),
+        { airline: PROVIDER_1G.airline, source: PROVIDER_1G },
+    ];
+    const drafts = sources.flatMap(({ airline, source }) =>
+        DIVIDE_CASES.map(({ title, options }): BookingScenarioDraft => {
+            const airlines = source ? [airline] : AIRLINES_BY_BOOKING_TYPE[bookingType](airline);
+            const code = source?.provider ?? airline;
+            const draft = withAddOns(buildScenario(airlines, combo), `${combo.name}, ${title}`, {});
+            return {
+                ...(source ? withProvider(draft, source, bookingType) : draft),
+                bookingType,
+                tags: ['@divide', `@${bookingType}`, `@${code}`],
+                divideOptions: options,
+            };
+        }),
+    );
+    return withIds<BookingScenario>(`DV_${bookingType}`, byAirlineOrder(drafts));
+};
+
+/** Hãng chạy rebook flow (thêm provider 1G ở rebookScenariosByBookingType) */
+const REBOOK_AIRLINES: readonly string[] = ['VN', '9G', 'VU'];
+
+/** Case rebook: booking gốc giữ chỗ hoặc đã xuất vé (booking trạng thái nào cũng đặt lại được); chỉ test isOldPnr = "false" */
+const REBOOK_CASES: { title: string; options: RebookOptions }[] = [
+    { title: 'rebook HOLD booking to new PNR', options: { issueTicket: false, isOldPnr: 'false' } },
+    { title: 'rebook TICKETED booking to new PNR', options: { issueTicket: true, isOldPnr: 'false' } },
+];
+
+/**
+ * Scenario rebook flow (tạo booking → retrieve → tính giá đặt lại → đặt lại → retrieve PNR mới): id RB_OW_01..., tag @rebook.
+ * Mỗi hãng / provider 1G (không lọc NDC) × REBOOK_CASES, booking 1 adt + 1 chd + 1 inf (case base của flow sau booking), không add-on.
+ */
+export const rebookScenariosByBookingType = (bookingType: AfterBookingType): BookingScenario[] => {
+    const combo = TRAVELER_COMBOS.adultChildInfant;
+    const sources: { airline: string; source?: ProviderSource }[] = [
+        ...REBOOK_AIRLINES.map((airline) => ({ airline })),
+        { airline: PROVIDER_1G.airline, source: PROVIDER_1G },
+    ];
+    const drafts = sources.flatMap(({ airline, source }) =>
+        REBOOK_CASES.map(({ title, options }): BookingScenarioDraft => {
+            const airlines = source ? [airline] : AIRLINES_BY_BOOKING_TYPE[bookingType](airline);
+            const code = source?.provider ?? airline;
+            const draft = withAddOns(buildScenario(airlines, combo), `${combo.name}, ${title}`, {});
+            return {
+                ...(source ? withProvider(draft, source, bookingType) : draft),
+                bookingType,
+                tags: ['@rebook', `@${bookingType}`, `@${code}`],
+                rebookOptions: options,
+            };
+        }),
+    );
+    return withIds<BookingScenario>(`RB_${bookingType}`, byAirlineOrder(drafts));
+};

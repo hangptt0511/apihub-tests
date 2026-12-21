@@ -100,7 +100,7 @@ export interface BookingRetrieveResponse {
   /** Mã đơn hàng (giống Booking) */
   orderNumber?: string;
 
-  /** Mã đặt chỗ phía hãng. Tài liệu ghi List string, model Booking ghi string */
+  /** Mã đặt chỗ phía hãng. Tùy provider trả string hoặc mảng string */
   airlinePnrNumbers?: string[] | string;
 
   /** Trạng thái booking: HOLD, TICKETING, TICKETED, CANCEL, BOOK_ERROR */

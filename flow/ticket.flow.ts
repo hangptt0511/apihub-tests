@@ -6,6 +6,7 @@ import { buildTicketIssueRequest } from '../utils/flight.utils';
 import type { ApiRecorder } from '../core/api-recorder';
 import type { FlightContext } from '../core/flight-context';
 import type { RetrievedBooking } from './retrieve.step';
+import { bookingText } from '../utils/step-log.util';
 
 type ApiFeature<S, V> = { service: S; validator: V };
 
@@ -36,6 +37,7 @@ async function issueStep(
         await recorder.subStep(retrieveReq.pnrNumber, retrieved.length, async () => {
             const request = buildTicketIssueRequest(retrieveReq, booking);
             const res = await recorder.call(() => issueApi.service.issue(request));
+            if (res.data) recorder.addOutput(() => [bookingText(res.data)]);
 
             const data = issueApi.validator.validateAll(res);
             issueApi.validator.validateMatchesRequest(request, data);
@@ -65,6 +67,7 @@ async function retrieveAfterIssueStep(
         // Nhiều PNR: mỗi PNR một bước con ('8.1 Retrieve booking ABC123'); một PNR: '8 retrieve booking ABC123'
         await recorder.subStep(request.pnrNumber, issued.length, async () => {
             const res = await recorder.call(() => retrieveApi.service.retrieve(request));
+            if (res.data) recorder.addOutput(() => [bookingText(res.data)]);
 
             const data = retrieveApi.validator.validateAll(res);
             retrieveApi.validator.validateMatchesRequest(request, data);

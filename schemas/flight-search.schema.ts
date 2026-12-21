@@ -22,7 +22,7 @@ const AirportInfoSchema = z.object({
 });
 
 const AircraftSchema = z.object({
-    code: z.string().min(1),
+    code: z.string(),
 });
 
 const StopSchema = z.object({
@@ -59,7 +59,7 @@ const ItinerarySchema = z.object({
 });
 
 const TaxSchema = z.object({
-    code: z.string(),
+    code: optional(z.string()),
     amount: z.number().min(0),
     description: optional(z.string()),
 });

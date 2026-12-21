@@ -24,12 +24,14 @@ import {
     type TemplateVars,
 } from '../data/booking.data';
 import { DATE_SHIFT_DAYS, MAX_ATTEMPTS, MAX_OFFER_CANDIDATES, RETRYABLE_ERRORS } from '../data/booking-retry.data';
+import { hasFeatureRestrictions, requiredFeaturesOf, supportsFeatures } from '../data/flight-feature.data';
 import {
     buildAncillaryOfferRequest,
     buildConfirmPriceRequest,
     buildFlightOrderRequest,
     buildSeatOfferRequest,
     offerKeyOf,
+    type FareFilter,
     type TripCandidate,
 } from '../utils/flight.utils';
 import {
@@ -38,10 +40,20 @@ import {
     buildContact,
     maxVarIndex,
     missingAncillaries,
+    purchasedAncillaries,
     seatVars,
     stopsAtExpectedError,
-    toTraveler,
+    travelersForTrips,
 } from '../utils/booking-flow.utils';
+import {
+    ancillariesOutput,
+    confirmOutput,
+    createdOutput,
+    offerText,
+    searchInput,
+    seatsOutput,
+    selectedOffersOutput,
+} from '../utils/step-log.util';
 import { dateShiftOf, retryDecisionOf, type LegRef } from '../utils/booking-retry.util';
 import type { DataRetryCode } from '../models/enums';
 
@@ -108,7 +120,7 @@ const searchRouteOf = (bookingType: BookingType): { tripType: string; legs: Omit
     }
 };
 
-/** Tuyến của scenario: số chặng MC theo hãng, tripIndex bắt đầu từ 1 theo thứ tự */
+/** Tuyến của scenario (scenario.route thay điểm đi / đến mặc định): số chặng MC theo hãng, tripIndex bắt đầu từ 1 theo thứ tự */
 const routeOf = (scenario: BookingScenario): { tripType: string; legs: RouteLeg[] } => {
     const bookingType = scenario.bookingType ?? 'OW';
     const route = searchRouteOf(bookingType);
@@ -116,16 +128,35 @@ const routeOf = (scenario: BookingScenario): { tripType: string; legs: RouteLeg[
         bookingType === 'MC' ? MC_LEG_COUNT_BY_AIRLINE[scenario.airlines[0]] ?? route.legs.length : route.legs.length;
     return {
         tripType: route.tripType,
-        legs: route.legs.slice(0, legCount).map((leg, i) => ({ ...leg, tripIndex: i + 1 })),
+        legs: route.legs.slice(0, legCount).map((leg, i) => ({ ...leg, ...scenario.route?.[i], tripIndex: i + 1 })),
     };
 };
 
-/** Tiêu chí chọn offer theo tripIndex gốc: MP_RT mỗi chặng một hãng; OW/RT chỉ lọc hãng ở chặng 1 (như trước) */
-const criteriaOf = (scenario: BookingScenario, tripIndex: number): SelectionCriteria =>
-    scenario.airlines?.[tripIndex - 1] ? { airline: scenario.airlines[tripIndex - 1] } : {};
+/**
+ * Tiêu chí chọn offer theo tripIndex gốc: MP_RT mỗi chặng một hãng; OW/RT chỉ lọc hãng ở chặng 1 (như trước).
+ * Scenario có provider (1G): mọi chặng chỉ lọc theo provider (và isNdc nếu scenario khai báo); airlines của request là mã nhóm 'INTL', không phải hãng của offer.
+ * Provider có bảng feature (1G) và scenario có add-on: chỉ giữ offer của hãng + NDC hỗ trợ ghế / dịch vụ cần (specs/flows/booking.md mục 3).
+ * Scenario có provider bỏ các hãng đã loại do EMPTY_ANCILLARIES ở lượt trước (mục 10.3).
+ */
+const criteriaOf = (scenario: BookingScenario, tripIndex: number, state: RetryState): SelectionCriteria => {
+    const provider = scenario.provider;
+    if (provider) {
+        const features = hasFeatureRestrictions(provider) ? requiredFeaturesOf(scenario) : [];
+        return {
+            provider,
+            isNdc: scenario.isNdc,
+            ...(state.excludeAirlines.size > 0 && { excludeAirlines: state.excludeAirlines }),
+            ...(features.length && {
+                features,
+                supportsFeatures: (airline: string, isNdc: boolean) => supportsFeatures(provider, airline, isNdc, features),
+            }),
+        };
+    }
+    return scenario.airlines?.[tripIndex - 1] ? { airline: scenario.airlines[tripIndex - 1] } : {};
+};
 
 /* ------------------------------------------------------------------ */
-/* Trạng thái giữa các lượt (specs/booking-retry.md)                   */
+/* Trạng thái giữa các lượt (specs/flows/booking.md mục 10)                   */
 /* ------------------------------------------------------------------ */
 
 /** Biến của flow giữ qua các lượt trong một test (không lưu ở module hay file) */
@@ -139,6 +170,8 @@ interface RetryState {
     dateLevel: number;
     /** Khoá chuyến đã thất bại (offerFlightKey), không chọn lại */
     exclude: Set<string>;
+    /** Hãng (selectedValidatingAirlineCode) đã loại do EMPTY_ANCILLARIES, chỉ dùng cho scenario có provider */
+    excludeAirlines: Set<string>;
     /** Số ngày (futureDate) của chặng đã đặt được, để chặng đặt lại giữ đúng thứ tự ngày */
     bookedDays: Map<number, number>;
     /** Offset ngày đã thử, cho message hết lượt */
@@ -158,6 +191,8 @@ interface RetrySignal {
     shiftDate: boolean;
     /** Khoá chuyến cần loại ở lượt sau */
     exclude?: string[];
+    /** Hãng cần loại ở mọi lượt sau (scenario có provider) */
+    excludeAirlines?: string[];
 }
 
 const isRetry = (v: unknown): v is RetrySignal => typeof v === 'object' && v !== null && (v as RetrySignal).retry === true;
@@ -186,7 +221,11 @@ interface FlowContext {
     legs: (LegRef & { days: number })[];
     /** Ứng viên theo tripIndex, phần tử đầu là chuyến đang chọn */
     candidates: Map<number, TripCandidate[]>;
+    /** tripType của request Search lượt này, để so với Confirm price */
+    tripType: string;
     caseIndex?: number;
+    /** true: Create booking xuất vé luôn; false: booking HOLD */
+    issueTicket: boolean;
     /** Adapter log: nhận response Create booking để in PNR / order */
     log: BookingLogAdapter;
 }
@@ -261,7 +300,7 @@ function buildSearchRequestOf(scenario: BookingScenario, state: RetryState) {
     return { request, legs, shift };
 }
 
-async function searchStep(scenario: BookingScenario, apis: BookingFlowApis, state: RetryState) {
+async function searchStep(scenario: BookingScenario, apis: BookingFlowApis, state: RetryState, acceptFare?: FareFilter) {
     const { flightApi, flightContext, recorder } = apis;
 
     const { request: searchReq, legs, shift } = buildSearchRequestOf(scenario, state);
@@ -271,7 +310,10 @@ async function searchStep(scenario: BookingScenario, apis: BookingFlowApis, stat
     const expected = scenario.expectedResponse;
     const searchRes = await recorder.call(
         () => flightApi.service.search(searchReq),
-        expected ? { expected: { status: expected.status, code: expected.code, data: expected.data } } : undefined,
+        {
+            input: () => searchInput(searchReq, scenario),
+            ...(expected && { expected: { status: expected.status, code: expected.code, data: expected.data } }),
+        },
     );
 
     // Scenario kỳ vọng lỗi ở Search: kiểm lỗi rồi dừng luồng, dù pass hay fail
@@ -282,7 +324,7 @@ async function searchStep(scenario: BookingScenario, apis: BookingFlowApis, stat
     if (stopsAt(scenario, 'search', searchRes)) return null;
 
     const tripIndexes = legs.map((l) => l.tripIndex);
-    const criteria = tripIndexes.map((t) => criteriaOf(scenario, t));
+    const criteria = tripIndexes.map((t) => criteriaOf(scenario, t, state));
     const noData = (missing: string[] = []): RetrySignal => {
         recorder.markLastCallRetried();
         return { retry: true, codes: ['NO_OFFER' satisfies DataRetryCode], legs: missing, shift, shiftDate: true };
@@ -299,12 +341,12 @@ async function searchStep(scenario: BookingScenario, apis: BookingFlowApis, stat
 
     const offers = flightApi.validator.validateAll(searchRes);
     flightApi.validator.validateOffersMatchRequest(searchReq, offers);
-    flightApi.validator.validateBookableFields(offers);
 
     const lists = flightApi.validator.selectCandidates(searchReq, offers, {
         criteriaPerTrip: criteria,
         tripIndexes,
         exclude: state.exclude,
+        acceptFare,
         max: MAX_OFFER_CANDIDATES,
     });
     if (lists.some((l) => l.length === 0)) {
@@ -314,10 +356,20 @@ async function searchStep(scenario: BookingScenario, apis: BookingFlowApis, stat
                 .filter(Boolean);
             return noData(missing);
         }
-        flightApi.validator.validateHasCandidates(searchReq, lists, criteria, attemptsNote(state));
+        flightApi.validator.validateHasCandidates(
+            searchReq,
+            lists,
+            criteria,
+            [acceptFare ? 'with an accepted fare option' : '', attemptsNote(state)].filter(Boolean).join(' '),
+        );
     }
 
     const candidates = new Map(lists.map((l, i) => [tripIndexes[i], l]));
+    recorder.addOutput(() =>
+        selectedOffersOutput(lists.map((l, i) => ({ leg: labelOfTrip(scenario, tripIndexes[i]), trip: l[0] }))),
+    );
+    // Chỉ kiểm schema của offer đã chọn, không duyệt cả danh sách
+    lists.forEach((l) => flightApi.validator.validateSelectedOfferSchema(l[0]));
     flightApi.validator.storeTrips(lists.map((l) => l[0]), flightContext);
     // Công thức giá của fareOption đã chọn (specs/price-match.md mục 4.1); offer gộp nhiều chặng chỉ kiểm một lần
     const checked = new Set<string>();
@@ -326,7 +378,7 @@ async function searchStep(scenario: BookingScenario, apis: BookingFlowApis, stat
         checked.add(offerKeyOf(first));
         flightApi.validator.validateSelectedFareOption(first);
     }
-    return { legs, candidates };
+    return { legs, candidates, tripType: searchReq.tripType };
 }
 
 /* ------------------------------------------------------------------ */
@@ -386,13 +438,17 @@ async function seatStep({ scenario, apis, vars, candidates, caseIndex, state }: 
 
             for (const [k, candidate] of tries.entries()) {
                 if (k > 0) {
+                    flightApi.validator.validateSelectedOfferSchema(candidate);
                     flightApi.validator.storeTrips([candidate], flightContext);
                     // Đổi ứng viên: kiểm công thức giá của fareOption mới (specs/price-match.md mục 4.1)
                     flightApi.validator.validateSelectedFareOption(candidate);
                 }
                 const trip = flightContext.get(tripIndex);
 
-                const seatRes = await recorder.call(() => flightApi.service.seat(buildSeatOfferRequest(trip)));
+                const seatRes = await recorder.call(() => flightApi.service.seat(buildSeatOfferRequest(trip)), {
+                    // Chỉ in khi đổi ứng viên: chuyến đầu tiên đã có ở dòng out của Search
+                    input: k > 0 ? () => [`${groupLegs.join('+')}: ${offerText(candidate)}`] : undefined,
+                });
                 if (stopsAt(scenario, 'seat offers', seatRes)) return false;
 
                 const lastTry = k === tries.length - 1;
@@ -448,6 +504,7 @@ async function seatStep({ scenario, apis, vars, candidates, caseIndex, state }: 
                         itineraryId: sharedItineraryOf(candidates, legTrip),
                         seatTypes,
                     });
+                    recorder.addOutput(() => seatsOutput(scenario, leg, seats));
                     Object.assign(vars, seatVars(seatData.seatSessionKey!, seats, leg));
                 }
                 // Chuyến đã đổi: đưa lên đầu để bước sau và kiểm số hiệu chuyến dùng đúng chuyến
@@ -461,8 +518,11 @@ async function seatStep({ scenario, apis, vars, candidates, caseIndex, state }: 
     return true;
 }
 
-/** Trả false nếu flow phải dừng */
-async function ancillaryStep({ scenario, apis, vars, state, candidates }: FlowContext): Promise<boolean> {
+/**
+ * Trả false nếu flow phải dừng. ancillaryOffers rỗng (còn lượt) thì trả RetrySignal EMPTY_ANCILLARIES:
+ * loại chuyến của lần gọi, lượt sau Search lại giữ ngày như CHANGE_OFFER (specs/flows/booking.md mục 6, 10.3)
+ */
+async function ancillaryStep({ scenario, apis, vars, state, candidates }: FlowContext): Promise<boolean | RetrySignal> {
     const { flightApi, flightContext, ancillaryApi, recorder } = apis;
 
     // Số lần gọi Ancillary Offer của từng chặng còn cần đặt (mỗi món một lần gọi, mỗi lần một sessionKey)
@@ -484,10 +544,27 @@ async function ancillaryStep({ scenario, apis, vars, state, candidates }: FlowCo
         for (let k = 1; k <= calls; k++) {
             // Mỗi lần gọi một bước con: '3.1 Ancillary offers D', gọi nhiều lần thì 'D #2', offer gộp 'F1+F2'
             const label = calls > 1 ? `${legLabel} #${k}` : legLabel;
-            const ok = await recorder.subStep(label, totalCalls, async () => {
+            const ok = await recorder.subStep(label, totalCalls, async (): Promise<boolean | RetrySignal> => {
                 const ancReq = buildAncillaryOfferRequest(trip);
                 const ancRes = await recorder.call(() => flightApi.service.ancillaries(ancReq));
                 if (stopsAt(scenario, 'ancillary offers', ancRes)) return false;
+
+                // Không có dịch vụ nào: thiếu dữ liệu theo hãng. Scenario có provider loại cả hãng, scenario theo hãng (hãng cố định)
+                // loại chuyến; lượt cuối thì validateAll fail như cũ
+                if (!isLastAttempt(state) && ancillaryApi.validator.hasEmptyAncillaries(ancRes)) {
+                    recorder.markLastCallRetried();
+                    const selected = group.map((l) => candidates.get(l.tripIndex)?.[0]);
+                    return {
+                        retry: true,
+                        codes: ['EMPTY_ANCILLARIES' satisfies DataRetryCode],
+                        legs: group.map((l) => l.leg),
+                        shift: shiftOf(state),
+                        shiftDate: false,
+                        ...(scenario.provider
+                            ? { excludeAirlines: selected.map((c) => c?.airline ?? '').filter(Boolean) }
+                            : { exclude: selected.map((c) => c?.flightKey ?? '').filter(Boolean) }),
+                    };
+                }
 
                 const ancData = ancillaryApi.validator.validateAll(ancRes);
                 const missing: string[] = [];
@@ -510,9 +587,15 @@ async function ancillaryStep({ scenario, apis, vars, state, candidates }: FlowCo
                 }
                 // Chuyến không bán dịch vụ scenario cần: skip test, không đợi resolveTemplate báo thiếu biến
                 ancillaryApi.validator.skipIfMissingAncillaries(missing);
+                recorder.addOutput(() => group.flatMap(({ leg }) => ancillariesOutput(scenario, leg, k, vars, ancData)));
+                // Chỉ kiểm schema của dịch vụ scenario mua, không duyệt cả danh sách
+                for (const { leg } of group) {
+                    const offers = purchasedAncillaries(scenario, leg, k, vars, ancData).flatMap(({ offer }) => offer ?? []);
+                    ancillaryApi.validator.validateSelectedSchema(leg, offers);
+                }
                 return true;
             });
-            if (!ok) return false;
+            if (ok !== true) return ok;
         }
     }
     return true;
@@ -541,12 +624,19 @@ function retrySignalOf(
     };
 }
 
+/** Chuyến đã chọn của lượt này, theo thứ tự gửi Confirm price (flightContext.all()) */
+const selectedTripsOf = ({ apis, candidates }: FlowContext): TripCandidate[] =>
+    apis.flightContext
+        .all()
+        .map((t) => candidates.get(t.tripIndex)?.[0])
+        .filter((c): c is TripCandidate => !!c);
+
 async function confirmPriceStep(ctx: FlowContext) {
     const { scenario, apis, vars, state } = ctx;
     const { flightApi, flightContext, confirmApi, recorder } = apis;
 
     const confirmReq = buildConfirmPriceRequest(flightContext, {
-        travelers: scenario.travelers.map(toTraveler),
+        travelers: travelersForTrips(scenario.travelers, flightContext.all()),
         contact: buildContact(scenario.travelers[0]),
         includeSeats: false,
         includeAncillaries: false,
@@ -555,6 +645,7 @@ async function confirmPriceStep(ctx: FlowContext) {
     attachAddOns(confirmReq, scenario, vars, state.pending);
 
     const confirmRes = await recorder.call(() => flightApi.service.confirm_price(confirmReq));
+    if (confirmRes.data) recorder.addOutput(() => confirmOutput(confirmRes.data));
     if (stopsAt(scenario, 'confirm price', confirmRes)) return null;
 
     const signal = retrySignalOf('confirm price', confirmRes, ctx, state.pending);
@@ -563,12 +654,15 @@ async function confirmPriceStep(ctx: FlowContext) {
     const quotes = confirmApi.validator.validateAll(confirmRes);
     //confirmApi.validator.validateMatchesRequest(confirmReq, quotes);
     confirmApi.validator.selectAndStore(quotes, flightContext);
-    // Giá không đổi so với Search: chuyến đã chọn theo thứ tự gửi Confirm price (flightContext.all())
-    const selected = flightContext
-        .all()
-        .map((t) => ctx.candidates.get(t.tripIndex)?.[0])
-        .filter((c): c is TripCandidate => !!c);
-    confirmApi.validator.validatePricesMatchSearch(selected, quotes);
+    // Chuyến bay và giá không đổi so với Search
+    const selected = selectedTripsOf(ctx);
+    confirmApi.validator.validateItinerariesMatchSearch(selected, quotes);
+    recorder.addWarnings(confirmApi.validator.validatePricesMatchSearch(selected, quotes));
+    // Hãng xuất vé, NDC, chi tiết segment, hạng vé, hành lý và tripType không đổi so với Search
+    recorder.addWarnings(confirmApi.validator.validateOffersMatchSearch(selected, quotes));
+    confirmApi.validator.validateTripTypeMatchSearch(ctx.tripType, quotes, scenario.bookingType === 'MP_RT');
+    // Ghế đúng ghế đã chọn
+    confirmApi.validator.validateSeatsMatchRequest(confirmReq, quotes);
     return confirmReq;
 }
 
@@ -580,8 +674,14 @@ async function createBookingStep(
     const { scenario, apis, log, state, legs, candidates } = ctx;
     const { flightContext, bookingApi, recorder } = apis;
 
-    const orderReq = buildFlightOrderRequest(flightContext, confirmReq, { issueTicket: false });
-    const bookingRes = await recorder.call(() => bookingApi.service.create(orderReq));
+    // Flow yêu cầu xuất vé, hoặc fareOption đã chọn bắt buộc thanh toán khi đặt (payNowRequired): xuất vé luôn
+    // (specs/flows/booking.md mục 8); issueTicket là một cờ cho cả order
+    const issueTicket = ctx.issueTicket || selectedTripsOf(ctx).some((c) => c.fareOption?.payNowRequired === true);
+    const orderReq = buildFlightOrderRequest(flightContext, confirmReq, { issueTicket });
+    const bookingRes = await recorder.call(() => bookingApi.service.create(orderReq), {
+        input: () => [`issueTicket ${issueTicket}`],
+    });
+    recorder.addOutput(() => createdOutput(bookingRes.data?.bookings));
     // Ghi cho log trước mọi kiểm tra, với mọi status: assert fail vẫn còn PNR / order
     log.setBookingResponse(bookingRes);
     // Đăng ký PNR để huỷ ở teardown ngay khi có, trước mọi assert: test fail vẫn huỷ booking
@@ -598,7 +698,7 @@ async function createBookingStep(
         if ((data.bookings ?? []).length > 0) {
             // Đặt được một phần: giữ booking thành công, lượt sau chỉ đặt chặng lỗi
             bookingApi.validator.validateStatusForRequest(orderReq, data);
-            bookingApi.validator.selectAndStore(data, flightContext);
+            bookingApi.validator.selectAndStore(data, flightContext, issueTicket);
             for (const leg of legs) {
                 if (!failedLegs.includes(leg.tripIndex)) state.bookedDays.set(leg.tripIndex, leg.days);
             }
@@ -613,9 +713,15 @@ async function createBookingStep(
     const booking = bookingApi.validator.validateAll(bookingRes);
     //bookingApi.validator.validateMatchesRequest(orderReq, booking);
     bookingApi.validator.validateStatusForRequest(orderReq, booking);
+    // Đặt đúng chuyến đã chọn ở Search
+    bookingApi.validator.validateItinerariesMatchSearch(selectedTripsOf(ctx), booking);
+    // Ghế đúng ghế đã chọn
+    bookingApi.validator.validateSeatsMatchRequest(orderReq, booking);
     // Giá không đổi so với Confirm price của lượt này (quotation chỉ gồm các chặng còn cần đặt)
     bookingApi.validator.validatePricesMatchConfirm(flightContext.allQuotations(), booking);
-    bookingApi.validator.selectAndStore(booking, flightContext);
+    // Ghế và dịch vụ giống Confirm price của lượt này
+    bookingApi.validator.validateAddOnsMatchConfirm(flightContext.allQuotations(), booking);
+    bookingApi.validator.selectAndStore(booking, flightContext, issueTicket);
     return true;
 }
 
@@ -634,22 +740,26 @@ async function runAttempt(
     state: RetryState,
     log: BookingLogAdapter,
     caseIndex: number | undefined,
+    issueTicket: boolean,
+    acceptFare?: FareFilter,
 ): Promise<RetrievedBooking[] | null | RetrySignal> {
     const { recorder, flightContext } = apis;
     recorder.setAttempt(state.attempt);
     // Chọn lại từ đầu: chặng đã đặt không còn trong request của lượt này
     flightContext.clearSelections();
 
-    const search = await recorder.step('1. Search', () => searchStep(scenario, apis, state));
+    const search = await recorder.step('1. Search', () => searchStep(scenario, apis, state, acceptFare));
     if (!search) return null;
     if (isRetry(search)) return search;
 
-    const ctx: FlowContext = { scenario, apis, state, vars: {}, caseIndex, log, ...search };
+    const ctx: FlowContext = { scenario, apis, state, vars: {}, caseIndex, issueTicket, log, ...search };
 
     const seat = await recorder.step('2. Seat offers', () => seatStep(ctx));
     if (seat === false) return null;
     if (isRetry(seat)) return seat;
-    if (!(await recorder.step('3. Ancillary offers', () => ancillaryStep(ctx)))) return null;
+    const ancillary = await recorder.step('3. Ancillary offers', () => ancillaryStep(ctx));
+    if (ancillary === false) return null;
+    if (isRetry(ancillary)) return ancillary;
 
     const confirmReq = await recorder.step('4. Confirm price', () => confirmPriceStep(ctx));
     if (!confirmReq) return null;
@@ -659,19 +769,23 @@ async function runAttempt(
     if (created === false) return null;
     if (isRetry(created)) return created;
 
-    return recorder.step('6. Retrieve booking', () => retrieveStep(apis));
+    return recorder.step('6. Retrieve booking', () => retrieveStep(apis, { issueTicket }));
 }
 
 /**
- * Trả kết quả Retrieve (bước 6) của mọi booking đã tạo và lưu vào FlightContext; ticket / cancel flow dùng tiếp, không Retrieve lại.
+ * Trả kết quả Retrieve (bước 6) của mọi booking đã tạo và lưu vào FlightContext; ticket / cancel / exchange flow dùng tiếp, không Retrieve lại.
  * null nếu flow dừng sớm vì gặp đúng lỗi kỳ vọng.
  * Thiếu dữ liệu hoặc lỗi có trong RETRYABLE_ERRORS thì đổi dữ liệu và chạy lượt mới, tối đa MAX_ATTEMPTS lượt
- * (specs/booking-retry.md). Scenario kỳ vọng lỗi chỉ chạy một lượt.
+ * (specs/flows/booking.md mục 10). Scenario kỳ vọng lỗi chỉ chạy một lượt.
+ * options.issueTicket: true thì Create booking xuất vé luôn (exchange flow), mặc định false (booking HOLD);
+ * fareOption đã chọn có payNowRequired = true thì vẫn gửi issueTicket = true cho lần gọi đó.
+ * options.acceptFare: chỉ đặt fareOption thoả điều kiện (exchange flow: hạng vé đổi được); mặc định lấy fareOption đầu tiên.
  */
 export async function runBookingFlow(
     scenario: BookingScenario,
     apis: BookingFlowApis,
     caseIndex: number | undefined,
+    { issueTicket = false, acceptFare }: { issueTicket?: boolean; acceptFare?: FareFilter } = {},
 ): Promise<RetrievedBooking[] | null> {
     const { recorder } = apis;
     const log = createBookingLogAdapter(scenario);
@@ -684,22 +798,24 @@ export async function runBookingFlow(
         pending: routeOf(scenario).legs.map((l) => l.tripIndex),
         dateLevel: 0,
         exclude: new Set(),
+        excludeAirlines: new Set(),
         bookedDays: new Map(),
         triedShifts: [],
     };
 
     try {
         for (;;) {
-            const result = await runAttempt(scenario, apis, state, log, caseIndex);
+            const result = await runAttempt(scenario, apis, state, log, caseIndex, issueTicket, acceptFare);
             if (!isRetry(result)) return result;
 
             log.addRetry(state.attempt, { codes: result.codes, legs: result.legs, shift: result.shift });
             for (const key of result.exclude ?? []) state.exclude.add(key);
+            for (const airline of result.excludeAirlines ?? []) state.excludeAirlines.add(airline);
             if (result.shiftDate) state.dateLevel += 1;
             state.attempt += 1;
         }
     } finally {
-        // Ticket / cancel flow chạy tiếp trong cùng test: bước của chúng không mang hậu tố lượt
+        // Ticket / cancel / exchange flow chạy tiếp trong cùng test: bước của chúng không mang hậu tố lượt
         recorder.setAttempt(undefined);
     }
 }

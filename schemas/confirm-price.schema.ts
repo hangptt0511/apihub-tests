@@ -21,11 +21,12 @@ const ItinerarySchema = z.object({
 }).passthrough();
 
 const FareDetailsBySegmentSchema = z.object({
+    itineraryId: optional(z.string()),
     segmentId: optional(z.string()),
     cabin: optional(z.string()),
     fareBasis: optional(z.string()),
-    brandedFare: optional(z.string()),
-    class: optional(z.string()),
+    fareClassCode: optional(z.string()),
+    fareClass: optional(z.string()),
 }).passthrough();
 
 const FareSchema = z.object({
@@ -57,7 +58,7 @@ const AncillarySchema = z.object({
 }).passthrough();
 
 const FlightInfoSchema = z.object({
-    triptype: optional(z.string()),
+    tripType: optional(z.string()),
     itineraries: optional(z.array(ItinerarySchema)),
     currency: optional(z.string()),
     totalPrice: optional(z.number()),

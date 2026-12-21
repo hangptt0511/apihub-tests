@@ -12,7 +12,7 @@ import {
     pickSeats,
 } from '../utils/flight.utils';
 import { SEAT_STATUS_CODES, SEAT_TYPES, type SeatType } from '../models/enums';
-import { SeatOfferResponseSchema } from '../schemas/seat-offer.schema';
+import { SeatOfferResponseSchema, SeatOfferSchema } from '../schemas/seat-offer.schema';
 
 export class SeatOfferValidator extends BaseValidator<SeatOfferResponse> {
     protected readonly name = 'SeatOfferValidator';
@@ -31,7 +31,7 @@ export class SeatOfferValidator extends BaseValidator<SeatOfferResponse> {
         }
     }
 
-    /** Gộp envelope + schema + nghiệp vụ, dùng cho test happy path */
+    /** Gộp envelope + schema khung (sessionKey, cabin) + nghiệp vụ. Schema từng ghế chỉ kiểm trên ghế đã chọn (selectAndStore) */
     validateAll(response: ApiResponse<SeatOfferResponse>): SeatOfferResponse {
         this.validateEnvelopeSuccess(response);
         const data = this.validateSchemaNotEmpty(response);
@@ -96,7 +96,7 @@ export class SeatOfferValidator extends BaseValidator<SeatOfferResponse> {
 
     /**
      * Seat trả 200 nhưng sơ đồ ghế rỗng (không có cabinCompartments hoặc không cabin nào có seatOffer), không assert:
-     * thiếu dữ liệu của chuyến, flow đổi chuyến / dời ngày (specs/booking-retry.md Q13).
+     * thiếu dữ liệu của chuyến, flow đổi chuyến / dời ngày (specs/flows/booking.md mục 5, dòng 2.4).
      * Thiếu seatSessionKey không tính ở đây: vẫn fail ở assertUsable.
      */
     hasEmptySeatMap(response: ApiResponse<SeatOfferResponse>): boolean {
@@ -111,7 +111,7 @@ export class SeatOfferValidator extends BaseValidator<SeatOfferResponse> {
     }
 
     /**
-     * Đủ `seatCount` ghế trống chọn được không, không assert (specs/booking-retry.md):
+     * Đủ `seatCount` ghế trống chọn được không, không assert (specs/flows/booking.md mục 10):
      * thiếu thì flow đổi chuyến hoặc dời ngày; lượt cuối mới gọi selectAndStore để fail với message rõ.
      * `itineraryId`: chỉ đếm ghế của itinerary này (offer gộp nhiều chặng).
      * `seatTypes`: loại ghế bắt buộc theo vị trí (IIF cho người lớn có em bé đi kèm); bỏ trống = chỉ đếm số ghế.
@@ -127,6 +127,7 @@ export class SeatOfferValidator extends BaseValidator<SeatOfferResponse> {
 
     /**
      * Lưu seatSessionKey và `seatCount` ghế trống vào context (từ vị trí `seatStart`, đúng loại ghế bắt buộc).
+     * Ghế đã chọn được kiểm schema đầy đủ trước khi lưu, ghế không chọn thì không kiểm.
      * Dùng expect cứng vì thiếu ghế thì các bước chọn ghế sau không chạy được.
      */
     selectAndStore(
@@ -169,6 +170,10 @@ export class SeatOfferValidator extends BaseValidator<SeatOfferResponse> {
 
         const assigned = assignSeats(free, seatCount, seatStart, seatTypes);
         expect(assigned, `Cannot assign ${seatCount} seat(s) of required types at ${legLabel}`).toBeDefined();
+        this.validateItemsSchema(
+            SeatOfferSchema,
+            assigned!.map((s) => ({ label: `Trip ${tripIndex} seat ${s.rowNumber}${s.columnId}`, data: s })),
+        );
         const seats = pickSeats(assigned!);
 
         context.setSeatSessionKey(tripIndex, data.seatSessionKey!);

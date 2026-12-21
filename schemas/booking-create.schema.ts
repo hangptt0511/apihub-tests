@@ -108,7 +108,8 @@ export const FlightTicketSchema = z.object({
 
 const BookingSchema = z.object({
     pnrNumber: optional(z.string()),
-    airlinePnrNumbers: optional(z.string()),
+    // Tùy provider trả string hoặc mảng string: cho phép cả hai
+    airlinePnrNumbers: optional(z.union([z.string(), z.array(z.string())])),
     status: optional(z.string()),
     bookingDate: optional(z.string()),
     airlineLastTicketingDate: optional(z.string()),

@@ -3,6 +3,7 @@ import { ApiClient } from "../core/api-client";
 import { logger } from "../utils/logger";
 import { CreatedBookingRef, RegisterCreatedId } from "../core/types";
 import { FlightSearchValidator } from "../validators/flight-search.validator";
+import { FlightSearchByPnrValidator } from "../validators/flight-search-by-pnr.validator";
 import { FlightService } from "../services/flight.service";
 import { FlightContext } from "../core/flight-context";
 import { SeatOfferValidator } from "../validators/seat-offer.validator";
@@ -14,7 +15,20 @@ import { ManagerBookingService } from "../services/manager-booking.service";
 import { BookingCancelValidator } from "../validators/booking-cancel.validator";
 import { BookingRetrieveValidator } from "../validators/booking-retrieve.validator";
 import { TicketIssueValidator } from "../validators/ticket-issue.validator";
+import { ExchangePricingValidator } from "../validators/exchange-pricing.validator";
+import { ExchangeBookingValidator } from "../validators/exchange-booking.validator";
+import { RefundPricingValidator } from "../validators/refund-pricing.validator";
+import { RefundBookingValidator } from "../validators/refund-booking.validator";
+import { VoidTicketValidator } from "../validators/void-ticket.validator";
+import { DivideBookingValidator } from "../validators/divide-booking.validator";
+import { RebookPricingValidator } from "../validators/rebook-pricing.validator";
+import { RebookBookingValidator } from "../validators/rebook-booking.validator";
 import { ApiRecorder } from '../core/api-recorder';
+import { getKibanaConfig } from '../core/credentials';
+import { KibanaClient } from '../core/kibana-client';
+import { KibanaLogService } from '../services/kibana-log.service';
+import { KibanaLogValidator } from '../validators/kibana-log.validator';
+import { AccountingWebhookValidator } from '../validators/accounting-webhook.validator';
 
 /** Mỗi feature API gom service + validator vào một fixture, giống fixture UI ({ page, validator }) */
 type ApiFeature<S, V> = { service: S; validator: V };
@@ -23,6 +37,7 @@ export type ApiFixtures = {
     adminApiClient: ApiClient;
     registerCreatedId: RegisterCreatedId;
     flightApi: ApiFeature<FlightService, FlightSearchValidator>;
+    flightByPnrApi: ApiFeature<FlightService, FlightSearchByPnrValidator>;
     flightContext: FlightContext;
     seatApi: ApiFeature<FlightService, SeatOfferValidator>;
     ancillaryApi: ApiFeature<FlightService, AncillaryOfferValidator>;
@@ -31,6 +46,16 @@ export type ApiFixtures = {
     cancelApi: ApiFeature<ManagerBookingService, BookingCancelValidator>;
     retrieveApi: ApiFeature<BookingService, BookingRetrieveValidator>;
     issueApi: ApiFeature<BookingService, TicketIssueValidator>;
+    exchangePricingApi: ApiFeature<ManagerBookingService, ExchangePricingValidator>;
+    exchangeApi: ApiFeature<ManagerBookingService, ExchangeBookingValidator>;
+    refundPricingApi: ApiFeature<ManagerBookingService, RefundPricingValidator>;
+    refundApi: ApiFeature<ManagerBookingService, RefundBookingValidator>;
+    voidApi: ApiFeature<ManagerBookingService, VoidTicketValidator>;
+    divideApi: ApiFeature<ManagerBookingService, DivideBookingValidator>;
+    rebookPricingApi: ApiFeature<ManagerBookingService, RebookPricingValidator>;
+    rebookApi: ApiFeature<ManagerBookingService, RebookBookingValidator>;
+    /** null khi chưa cấu hình Kibana trong .env */
+    kibanaLogApi: (ApiFeature<KibanaLogService, KibanaLogValidator> & { accountingValidator: AccountingWebhookValidator }) | null;
     recorder: ApiRecorder;
 };
 
@@ -87,6 +112,11 @@ export const test = base.extend<ApiFixtures>({
         await use({ service, validator: new FlightSearchValidator() });
     },
 
+    flightByPnrApi: async ({ adminApiClient }, use) => {
+        const service = new FlightService(adminApiClient);
+        await use({ service, validator: new FlightSearchByPnrValidator() });
+    },
+
     flightContext: async ({ }, use) => {
         await use(new FlightContext());
     },
@@ -124,6 +154,60 @@ export const test = base.extend<ApiFixtures>({
     issueApi: async ({ adminApiClient }, use) => {
         const service = new BookingService(adminApiClient);
         await use({ service, validator: new TicketIssueValidator() });
+    },
+
+    exchangePricingApi: async ({ adminApiClient }, use) => {
+        const service = new ManagerBookingService(adminApiClient);
+        await use({ service, validator: new ExchangePricingValidator() });
+    },
+
+    exchangeApi: async ({ adminApiClient }, use) => {
+        const service = new ManagerBookingService(adminApiClient);
+        await use({ service, validator: new ExchangeBookingValidator() });
+    },
+
+    refundPricingApi: async ({ adminApiClient }, use) => {
+        const service = new ManagerBookingService(adminApiClient);
+        await use({ service, validator: new RefundPricingValidator() });
+    },
+
+    refundApi: async ({ adminApiClient }, use) => {
+        const service = new ManagerBookingService(adminApiClient);
+        await use({ service, validator: new RefundBookingValidator() });
+    },
+
+    voidApi: async ({ adminApiClient }, use) => {
+        const service = new ManagerBookingService(adminApiClient);
+        await use({ service, validator: new VoidTicketValidator() });
+    },
+
+    divideApi: async ({ adminApiClient }, use) => {
+        const service = new ManagerBookingService(adminApiClient);
+        await use({ service, validator: new DivideBookingValidator() });
+    },
+
+    rebookPricingApi: async ({ adminApiClient }, use) => {
+        const service = new ManagerBookingService(adminApiClient);
+        await use({ service, validator: new RebookPricingValidator() });
+    },
+
+    rebookApi: async ({ adminApiClient }, use) => {
+        const service = new ManagerBookingService(adminApiClient);
+        await use({ service, validator: new RebookBookingValidator() });
+    },
+
+    /** Tra log Kibana theo traceId. Thiếu cấu hình thì null: test vẫn chạy, chỉ warn là không kiểm log */
+    kibanaLogApi: async ({ }, use) => {
+        const config = getKibanaConfig();
+        if (!config) {
+            logger.warn('[KIBANA] Log check skipped: KIBANA_URL, KIBANA_USERNAME or KIBANA_PASSWORD is not set');
+            await use(null);
+            return;
+        }
+        const requestContext = await request.newContext();
+        const service = new KibanaLogService(new KibanaClient(requestContext, config), config.index);
+        await use({ service, validator: new KibanaLogValidator(), accountingValidator: new AccountingWebhookValidator() });
+        await requestContext.dispose();
     },
 
     /** Ghi lần gọi API của test; teardown in đúng một console.log: pass 1 dòng, fail 1 khối */
