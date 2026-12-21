@@ -95,9 +95,18 @@ jobs:
         env:
           TEST_PATH: ${{ inputs.test_path }}
           TEST_GREP: ${{ inputs.grep }}
+          # Các flow chạy khi dev deploy xong; chạy tay thì theo test_path / grep
+          DEV_DEPLOYED_SPECS: >-
+            tests/booking-flow.spec.ts
+            tests/ticket-flow.spec.ts
+            tests/cancel-flow.spec.ts
         run: |
           ARGS=()
-          if [ -n "$TEST_PATH" ]; then ARGS+=("$TEST_PATH"); fi
+          if [ "$GITHUB_EVENT_NAME" = "repository_dispatch" ]; then
+            read -ra ARGS <<< "$DEV_DEPLOYED_SPECS"
+          elif [ -n "$TEST_PATH" ]; then
+            ARGS+=("$TEST_PATH")
+          fi
           if [ -n "$TEST_GREP" ]; then ARGS+=(--grep "$TEST_GREP"); fi
           npx playwright test "${ARGS[@]}"
 
